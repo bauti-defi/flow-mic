@@ -352,7 +352,7 @@ from the right PLUS button), never arbitrary keystrokes. Other environment knobs
 Return stays enabled), `ESPMIC_ENTER_DELAY` (seconds to wait after Fn release before Return;
 default 0.4). `ESPMIC_HOST`, `ESPMIC_PTT_KEY` and `ESPMIC_ENTER_DELAY` are captured into the
 LaunchAgent plist by `mac/install-receiver.sh` when set in its environment, e.g.
-`ESPMIC_HOST=[redacted-ip] ./mac/install-receiver.sh` when the device is on a different subnet
+`ESPMIC_HOST=192.168.1.50 ./mac/install-receiver.sh` when the device is on a different subnet
 than the Mac (mDNS does not cross subnets). Reinstalling without `ESPMIC_HOST` resets the agent
 to `espmic.local`. On a routed subnet UDP loss can be high; for reliable audio put the device on
 the same Wi-Fi as the Mac.

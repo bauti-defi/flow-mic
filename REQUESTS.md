@@ -32,10 +32,11 @@ Status of the operator's requests, newest first. Updated as work lands (all code
   accepted; protocol v3 pairing/reconnect/re-pair and all three negative probes rejected; wake
   word opened a hands-free session live. Still pending: physical touch/PWR wake toggle verification,
   real-voice/ambient false-trigger testing, and Enter-during-dictation paste timing check.
-- Network note (2026-12-26, resolved): device was moved to the Mac's 2.4 GHz Wi-Fi (`~/.config/espmic`
-  updated via `scripts/setup-wifi.sh`, NVS pairing preserved), now `espmic.local` = 192.168.1.108
-  on the same subnet as Mac 192.168.1.107. Receiver reinstalled without `ESPMIC_HOST`; it resolves
-  `espmic.local`, session authenticated, device connected, no Accessibility re-grant needed.
+- Network note (2026-12-26, resolved): device is on the Mac's current 2.4 GHz Wi-Fi
+  (`[redacted-network]`; `~/.config/espmic` updated via `scripts/setup-wifi.sh`, NVS pairing
+  preserved). `espmic.local` = [redacted-ip], same subnet as Mac [redacted-ip]. Receiver runs without
+  `ESPMIC_HOST`; it resolves `espmic.local`, session authenticated, device connected, no
+  Accessibility re-grant needed.
 - License: GPL-3.0 added (matches BlackHole driver build).
 - Wake-word cadence note: on-device CNN inference takes ~32 ms; firmware scores every 50 ms
   (I2S DMA 80 ms), uses threshold 0.97 / N=1, opens hands-free only with an authenticated session,
