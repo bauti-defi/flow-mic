@@ -150,21 +150,21 @@ header.)
 feeds `ww_push_16k()`, and scores every 50 ms while idle, enabled, not in a wake session, and
 past the 1 s cooldown. One inference takes ~32 ms on the ESP32-S3 (`-O3` in `wakeword.c`); the
 I2S DMA buffer is raised to 80 ms so capture survives the stall, and audio streaming pauses
-scoring. It starts a hands-free wake session when `WW_TRIGGER_COUNT` consecutive scores pass the
-firmware confirmation floor (`WAKE_CONFIRM_SCORE` 0.60; the header keeps the recall-first
-`WW_THRESHOLD` 0.50), at least 150 ms of speech-level audio (peak >= 700) is present in the 800 ms
-model window, at least 20 ms of that activity is in the newest 400 ms, and an authenticated
-receiver peer/session exists. The activity gates reject short handling/knocks like setting the
-device down on a table. Wake sessions end on ~1.5 s of silence after speech, 4 s with no speech,
+scoring. It starts a hands-free wake session when `WW_TRIGGER_COUNT` consecutive scores reach
+`WW_THRESHOLD` (0.50), at least 150 ms of speech-level audio (peak >= 700) is present in the
+800 ms model window, and an authenticated receiver peer/session exists. The activity gate is
+intended to reject short handling/knocks such as setting the device down on a table; real-world
+confirmation is pending. Wake sessions end on ~1.5 s of silence after speech, 4 s with no speech,
 peer loss, a button gesture, or 25 s max, then enter a 1 s cooldown. Wake-word working buffers
 (~93 KB) come from PSRAM; without PSRAM `ww_init()` fails, the detector is forced off, and
 push-to-talk still works. The shipped header is the `model_v3` CNN weights (8893 params) with
-constants hand-tuned to threshold 0.97 / N=1 for the 50 ms device cadence; on held-out
-synthetic-TTS voices at that operating point it measures recall 0.8137 (83/102), 29 false triggers
-over 928.3 s of negative streams (112.46/hour), and 11/72 hard-negative clips triggered (see
-section 4). With the firmware's 0.60 confirmation floor and activity gates, held-out
-synthetic-TTS recall is 100/102 (0.9804). Retraining with `train.py` calibrates at 50 ms / N=1
-and exports matching constants. After regenerating `wakeword_model.h`, rebuild and flash:
+constants hand-tuned to threshold 0.50 / N=1 for the 50 ms device cadence; on held-out
+synthetic-TTS voices at that operating point it measures recall 1.0000 (102/102), 227 false
+triggers over 928.3 s of negative streams (880.3/hour), and 29/72 hard-negative clips triggered.
+The firmware activity gate leaves that 102/102 held-out recall unchanged. The earlier 0.97 / N=1
+operating point measured recall 0.8137 (83/102) and 112.46 false triggers/hour. Retraining with
+`train.py` calibrates at 50 ms / N=1 and exports matching constants. After regenerating
+`wakeword_model.h`, rebuild and flash:
 
 ```sh
 ./scripts/flash-firmware.sh
@@ -173,11 +173,14 @@ and exports matching constants. After regenerating `wakeword_model.h`, rebuild a
 ## Limitations
 
 - Training and validation use synthetic macOS TTS voices only; held-out voices are also TTS. At
-  the shipped 0.97 / N=1 / 50 ms operating point the held-out synthetic-TTS validation shows 29
-  false triggers in 928 s (112.46/hour) and 11/72 hard-negative clips triggered, plus recall
-  0.8137. False positives and false negatives on real microphones, accents, room noise, and the
-  device's 48→16 kHz path are unmeasured (`metrics.txt` notes this explicitly); keep it off in
-  noisy rooms.
+  the shipped 0.50 / N=1 / 50 ms operating point the held-out synthetic-TTS validation shows 227
+  false triggers in 928.3 s (880.3/hour) and 29/72 hard-negative clips triggered, with recall
+  1.0000 (102/102); the firmware's 150 ms activity gate leaves that recall unchanged and is
+  intended to reject short handling transients, pending real-world confirmation. The earlier
+  0.97 / N=1 operating point measured 29 false triggers (112.46/hour), 11/72 hard-negative clips,
+  and recall 0.8137 (83/102). False positives and false negatives on real microphones, accents,
+  room noise, and the device's 48→16 kHz path are lightly measured (`metrics.txt` notes this
+  explicitly); keep it off in noisy rooms.
 - Detection is fixed to the phrase `"hey rick"`. The hard-negative list is finite synthetic
   speech, so real conversation can still trigger false positives; keep it off in noisy rooms and
   toggle with a screen tap or short middle-PWR press.

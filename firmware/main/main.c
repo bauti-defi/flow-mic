@@ -96,10 +96,7 @@ static const char *TAG = "flowmic";
 #define WAKE_SPEECH_PEAK   700                 // |sample| considered speech activity
 #define WAKE_MIN_PEAK      1500                // reject near-silence hits; accept confirmed soft speech
 #define WAKE_ACTIVITY_PEAK 1500                // only run wake front end above ambient noise
-#define WAKE_CONFIRM_SCORE 0.60f               // raise 0.50 recall-first model threshold; real hits measured 0.71+
 #define WAKE_MIN_ACTIVE_FRAMES 15              // require 150 ms of speech-level audio in the 800 ms model window
-#define WAKE_RECENT_FRAMES 40                  // newest 400 ms checked for recent activity
-#define WAKE_MIN_RECENT_FRAMES 2               // reject stale one-off impacts with no recent speech
 #define WAKE_HOLD_US       (600 * 1000LL)      // keep streaming ~0.6 s after loud audio
 #define WAKE_PRE_N         8192                // 512 ms pre-roll at 16 kHz (power of two)
 #define WAKE_BOOT_GUARD_US (10 * 1000 * 1000LL) // ignore boot/Wi-Fi transients
@@ -575,15 +572,8 @@ static void audio_task(void *arg) {
                 wake_tick = 0;
                 if (ww_ready() && wake_peak >= WAKE_ACTIVITY_PEAK) {
                     const float sc = ww_score();
-                    if (sc >= WAKE_CONFIRM_SCORE) {
-                        int recent_active = 0;
-                        for (int i = 0; i < WAKE_RECENT_FRAMES; i++) {
-                            int idx = ww_active_wr - 1 - i;
-                            if (idx < 0) idx += WW_FRAMES;
-                            recent_active += ww_active_ring[idx];
-                        }
-                        if (ww_active_count >= WAKE_MIN_ACTIVE_FRAMES &&
-                            recent_active >= WAKE_MIN_RECENT_FRAMES) {
+                    if (sc >= WW_THRESHOLD) {
+                        if (ww_active_count >= WAKE_MIN_ACTIVE_FRAMES) {
                             if (++wake_hits >= WW_TRIGGER_COUNT) {
                                 wake_hits = 0;
                                 if (wake_peak >= WAKE_MIN_PEAK && have_peer && session_valid) {
@@ -595,13 +585,16 @@ static void audio_task(void *arg) {
                                     wake_peak = 0;
                                     ww_last_loud_us = 0;
                                     ww_reset();
-                                    ESP_LOGI(TAG, "wake word: hey rick (score %.2f peak %d active %d/%d)", sc, hit_peak, ww_active_count, recent_active);
+                                    ESP_LOGI(TAG, "wake word: hey rick (score %.2f peak %d active %d)", sc, hit_peak, ww_active_count);
+                                } else if (now - last_wake_reject_log_us > 1000 * 1000LL) {
+                                    last_wake_reject_log_us = now;
+                                    ESP_LOGI(TAG, "wake candidate rejected (score %.2f peak %d active %d; peak/peer/session)", sc, wake_peak, ww_active_count);
                                 }
                             }
                         } else {
                             if (now - last_wake_reject_log_us > 1000 * 1000LL) {
                                 last_wake_reject_log_us = now;
-                                ESP_LOGI(TAG, "wake candidate rejected (score %.2f peak %d active %d/%d)", sc, wake_peak, ww_active_count, recent_active);
+                                ESP_LOGI(TAG, "wake candidate rejected (score %.2f peak %d active %d; activity)", sc, wake_peak, ww_active_count);
                             }
                             wake_hits = 0;
                         }
