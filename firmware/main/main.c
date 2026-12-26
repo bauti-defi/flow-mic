@@ -1101,7 +1101,6 @@ void app_main(void) {
         ESP_LOGE(TAG, "ESPMIC_PSK in wifi_secrets.h must be 64 hex characters");
         abort();
     }
-    esp_fill_random(s_device_nonce, sizeof(s_device_nonce));
 
     lcd_init();
 
@@ -1118,6 +1117,8 @@ void app_main(void) {
     mic_init(i2c);
 
     wifi_init();
+    // Fresh per-boot nonce; filled after Wi-Fi init so the RNG has true entropy.
+    esp_fill_random(s_device_nonce, sizeof(s_device_nonce));
 
     xTaskCreate(net_task, "net", 6144, NULL, 5, NULL);
     xTaskCreatePinnedToCore(audio_task, "audio", 6144, NULL, 6, NULL, 1);

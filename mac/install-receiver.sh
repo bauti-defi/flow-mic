@@ -19,7 +19,8 @@ launchctl bootout "$domain/$label" 2>/dev/null || true
 if [ "${1:-}" = "--uninstall" ]; then
     rm -f "$plist" "$bin"
     rmdir "$app_dir" 2>/dev/null || true
-    echo "uninstalled $label"
+    rm -f "$log"
+    echo "uninstalled $label (for full removal incl. driver and secrets run scripts/uninstall.sh)"
     exit 0
 fi
 
@@ -59,7 +60,8 @@ launchctl bootstrap "$domain" "$plist"
 echo "installed $label; logs: $log"
 if [ "$replaced" = 1 ]; then
     echo "The receiver binary changed, so macOS may refuse to press Fn until you re-grant it:"
-    echo "  1. tccutil reset PostEvent"
-    echo "  2. System Settings > Privacy & Security > Accessibility: toggle espmic off, then on"
+    echo "  1. System Settings > Privacy & Security > Accessibility: select espmic and press minus (Remove)"
+    echo "  2. launchctl kickstart -k gui/$(id -u)/com.espmic.receiver"
+    echo "  3. When espmic reappears in the list, toggle it on"
 fi
-echo "First run: allow espmic under System Settings > Privacy & Security > Accessibility (needed to press Fn for Wispr Flow)."
+echo "First run: allow espmic under System Settings > Privacy & Security > Accessibility (needed to press Fn for Wispr Flow). If it isn't listed, click + and pick ~/Library/Application Support/espmic/espmic."

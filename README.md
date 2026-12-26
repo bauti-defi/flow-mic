@@ -82,6 +82,11 @@ idf.py -p /dev/cu.usbmodemXXXX flash
 To watch the device log, run `idf.py -p /dev/cu.usbmodemXXXX monitor` (Ctrl-] exits). Opening the
 serial port resets the board.
 
+If you built this firmware before the protocol v2 / AES fixes, delete `firmware/sdkconfig` and let
+`idf.py` regenerate it so `sdkconfig.defaults` is applied (`CONFIG_MBEDTLS_AES_USE_INTERRUPT=n`).
+Firmware and receiver speak protocol v2 only and are not compatible with v1; update and reflash
+both together.
+
 ### 5. Install the virtual microphone (Mac)
 
 ```sh
