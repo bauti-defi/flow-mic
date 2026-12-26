@@ -271,9 +271,10 @@ when an authenticated receiver session exists (the session is re-checked before 
   The screen toggle needs a real touch (two consecutive finger-down polls; first 1.2 s after boot
   ignored); a short middle-PWR press toggles immediately.
 - **Limitations (experimental):** the model is trained from synthetic macOS TTS voices plus
-  augmentation. On the held-out synthetic-TTS validation at the earlier 0.97 / N=1 operating
-  point, `eval_ref.py` measures recall 0.8137 (83/102), 29 false triggers over 928.3 s of
-  negative streams (~112 false triggers/hour), and 11/72 hard-negative clips triggered.
+  augmentation. At the current 0.50 / N=1 operating point, `eval_ref.py` measures recall 102/102
+  (1.0000), 227 false triggers over 928.3 s of synthetic negative streams (~880 false
+  triggers/hour), and 29/72 hard-negative clips triggered; the earlier 0.97 / N=1 point measured
+  recall 0.8137 (83/102), 29 false triggers (~112/hour), and 11/72 hard-negative clips.
   Synthetic TTS only. On the device (2026-12-26), real attempts scored mostly 0.31–0.73 with one
   0.97 trigger, so the threshold was lowered to 0.50/N=1. Near-silence/boot transients produced
   0.98 at peak 693 and 0.62 at peak 538; a deliberate soft "hey rick" at ~7.8 s after boot
