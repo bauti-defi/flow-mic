@@ -2,7 +2,7 @@
 # Sends queued Wi-Fi credentials (~/.config/flowmic/wifi_networks) to a running Flow Mic
 # over its USB serial console. The device stores them in NVS ("wifi" namespace) and
 # remembers them across normal reflashes; flash erase wipes them. On success the local
-# pending credentials file is deleted (only the PSK stays on the Mac).
+# pending credentials file is deleted, so the Mac keeps no copy of the Wi-Fi password.
 set -euo pipefail
 
 port="${1:-}"

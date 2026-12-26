@@ -17,6 +17,8 @@
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 #include "driver/spi_master.h"
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "es7210_adc.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
@@ -40,6 +42,7 @@
 #include "mbedtls/constant_time.h"
 #include "mbedtls/gcm.h"
 #include "mbedtls/md.h"
+#include "mbedtls/platform_util.h"
 #include "mdns.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -47,7 +50,6 @@
 #include "identity.h"
 #include "wakeword.h"
 #include "wakeword_model.h"
-#include "wifi_secrets.h"  // FLOWMIC_PSK, outside the repo (Wi-Fi is provisioned at runtime)
 
 static const char *TAG = "flowmic";
 
@@ -101,23 +103,29 @@ static const char *TAG = "flowmic";
 #define WAKE_NO_SPEECH_US  (4 * 1000 * 1000LL) // no speech at all after the wake word
 #define WAKE_SESSION_MAX_US (25 * 1000 * 1000LL)
 
-// Wire protocol v3 (docs/protocol-v3.md; mutual pinned handshake on top of PSK):
-//   SUBSCRIBE (Mac -> device)  12-byte header || client_nonce(16) || mac_pub(65) ||
-//                              hmac_psk(32, "ESPMSUB3"||header||nonce||mac_pub) ||
-//                              sig_mac(72, ECDSA P-256 over "ESPMHELLO3"||header||nonce||mac_pub)
+// Wire protocol v4 (docs/protocol-v4.md; mutual pinned identities + ephemeral P-256 ECDH):
+//   SUBSCRIBE (Mac -> device)  12-byte header || client_nonce(16) || mac_eph_pub(65) ||
+//                              mac_pub(65) || sig_mac(72, ECDSA P-256 over
+//                              "FMICHELLO4" || header || client_nonce || mac_eph_pub || mac_pub)
 //   ACK (device -> Mac)        12-byte header || client_nonce(16) || device_nonce(16) ||
-//                              dev_pub(65) || sig_dev(72 over "ESPMACK3"||header||nonce||dn||
-//                              dev_pub||mac_pub) || AES-GCM tag(16, AAD = bytes 0..180)
+//                              dev_eph_pub(65) || dev_pub(65) || sig_dev(72 over
+//                              "FMICACK4" || header || client_nonce || device_nonce ||
+//                              mac_eph_pub || dev_eph_pub || dev_pub || mac_pub) ||
+//                              AES-GCM tag(16, AAD = bytes 0..245)
 //   AUDIO (device -> Mac)      12-byte header || AES-GCM ciphertext(960) || tag(16)
-//   session key = HKDF-SHA256(ikm=PSK, salt=client_nonce||device_nonce, info="flowmic v3 session")
-//   GCM IV = ('A','C') or ('A','U') || 2 zero bytes || uint64 LE seq; header is the AAD.
-#define PROTO_VERSION    3
-#define PSK_LEN          32
+//   session key = HKDF-SHA256(ikm = ECDH(mac_eph_priv, dev_eph_pub),
+//                             salt = client_nonce || device_nonce, info = "flowmic v4 session")
+//   GCM IV = stream prefix ('A','C' ACK, 'A','U' audio, 'A','E' enter, 'A','X' cancel)
+//            || 2 zero bytes || uint64 LE seq; header is the AAD.
+// The device stores no computer secret: only its own key, the computer's public key (pinned
+// over trusted USB via FLOWMIC_PAIR), and Wi-Fi credentials.
+#define PROTO_VERSION    4
+#define SESSION_KEY_LEN  32
+#define EPH_PRIV_LEN     32
 #define CLIENT_NONCE_LEN 16
 #define DEVICE_NONCE_LEN 16
 #define MAC_PUB_LEN      65
 #define SIG_FIELD_LEN    72
-#define SUB_HMAC_LEN     32
 #define GCM_TAG_LEN      16
 #define AUDIO_PLAIN_LEN  (FRAME_SAMPLES * (int)sizeof(int16_t))
 
@@ -133,16 +141,15 @@ typedef struct __attribute__((packed)) {
     uint32_t seq;     // little endian, per packet type stream
 } pkt_hdr_t;
 
-#define SUBSCRIBE_PACKET_LEN (sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN + SUB_HMAC_LEN + SIG_FIELD_LEN)
-#define ACK_PACKET_LEN       (sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + DEVICE_NONCE_LEN + MAC_PUB_LEN + SIG_FIELD_LEN + GCM_TAG_LEN)
+#define SUBSCRIBE_PACKET_LEN (sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN + MAC_PUB_LEN + SIG_FIELD_LEN)
+#define ACK_PACKET_LEN       (sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + DEVICE_NONCE_LEN + MAC_PUB_LEN + MAC_PUB_LEN + SIG_FIELD_LEN + GCM_TAG_LEN)
 #define ACK_AAD_LEN          (ACK_PACKET_LEN - GCM_TAG_LEN)
 #define AUDIO_PACKET_LEN     (sizeof(pkt_hdr_t) + AUDIO_PLAIN_LEN + GCM_TAG_LEN)
 #define ENTER_PACKET_LEN     (sizeof(pkt_hdr_t) + GCM_TAG_LEN)
 #define CANCEL_PACKET_LEN    (sizeof(pkt_hdr_t) + GCM_TAG_LEN)
 
-static uint8_t s_psk[PSK_LEN];
 static uint8_t s_device_nonce[DEVICE_NONCE_LEN];  // fresh per boot; makes session keys unique
-static uint8_t s_session_key[PSK_LEN];            // guarded by s_peer_lock
+static uint8_t s_session_key[SESSION_KEY_LEN];    // guarded by s_peer_lock
 static bool s_session_valid;                      // guarded by s_peer_lock
 static atomic_uint s_session_gen;                 // bumped whenever the session key changes
 // One lock serializes hardware AES use between net_task (ACKs) and audio_task (frames);
@@ -435,7 +442,7 @@ static void audio_task(void *arg) {
     bool was_talking = false;
     gesture_ctx_t gesture = {.state = G_IDLE};
 
-    uint8_t session_key[PSK_LEN];
+    uint8_t session_key[SESSION_KEY_LEN];
     uint32_t key_gen = 0;  // 0 means "no session key loaded yet"; s_session_gen starts at 0
     bool session_valid = false;
 
@@ -487,7 +494,7 @@ static void audio_task(void *arg) {
         const uint32_t gen = atomic_load_explicit(&s_session_gen, memory_order_acquire);
         if (gen != key_gen) {
             xSemaphoreTake(s_peer_lock, portMAX_DELAY);
-            memcpy(session_key, s_session_key, PSK_LEN);
+            memcpy(session_key, s_session_key, SESSION_KEY_LEN);
             session_valid = s_session_valid;
             xSemaphoreGive(s_peer_lock);
             key_gen = gen;
@@ -496,7 +503,7 @@ static void audio_task(void *arg) {
                 // Re-init: IDF's HW GCM computes the GHASH key H only once per context
                 // (gcm_state == INIT), so a re-keyed context would otherwise reuse the old H.
                 mbedtls_gcm_init(&s_gcm_audio);
-                mbedtls_gcm_setkey(&s_gcm_audio, MBEDTLS_CIPHER_ID_AES, session_key, PSK_LEN * 8);
+                mbedtls_gcm_setkey(&s_gcm_audio, MBEDTLS_CIPHER_ID_AES, session_key, SESSION_KEY_LEN * 8);
                 xSemaphoreGive(s_gcm_lock);
             }
         }
@@ -601,7 +608,7 @@ static void audio_task(void *arg) {
                     pkt_hdr_t *ch = (pkt_hdr_t *)cpkt;
                     hdr_fill(ch, PKT_CANCEL, 0, cancel_seq);
                     uint8_t civ[12];
-                    gcm_iv(civ, 'A', 'C', cancel_seq);
+                    gcm_iv(civ, 'A', 'X', cancel_seq);
                     uint8_t dummy = 0;
                     xSemaphoreTake(s_gcm_lock, portMAX_DELAY);
                     const int crc = mbedtls_gcm_crypt_and_tag(&s_gcm_audio, MBEDTLS_GCM_ENCRYPT, 0, civ, sizeof(civ),
@@ -690,42 +697,18 @@ static void audio_task(void *arg) {
 
 // ---------------------------------------------------------------- crypto
 
-static bool psk_load(void) {
-    const char *hex = FLOWMIC_PSK;
-    if (strlen(hex) != PSK_LEN * 2) return false;
-    for (int i = 0; i < PSK_LEN; i++) {
-        int v = 0;
-        for (int k = 0; k < 2; k++) {
-            const char c = hex[2 * i + k];
-            const int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10
-                        : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
-            if (d < 0) return false;
-            v = (v << 4) | d;
-        }
-        s_psk[i] = (uint8_t)v;
-    }
-    return true;
-}
-
-static const mbedtls_md_info_t *sha256_info(void) {
-    return mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-}
-
-static void hmac_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
-    mbedtls_md_hmac(sha256_info(), s_psk, PSK_LEN, data, len, out);
-}
-
-// HKDF-SHA256 producing 32 bytes: extract (salt = client||device nonce, ikm = PSK),
-// then one expand block T(1) = HMAC(PRK, info || 0x01).
-static bool session_key_derive(const uint8_t client_nonce[CLIENT_NONCE_LEN], uint8_t out[PSK_LEN]) {
-    static const char info[] = "flowmic v3 session";
+// HKDF-SHA256 producing 32 bytes: extract (salt = client||device nonce, ikm = ECDH shared
+// secret), then one expand block T(1) = HMAC(PRK, info || 0x01). Matches CryptoKit HKDF.
+static bool session_key_derive(const uint8_t client_nonce[CLIENT_NONCE_LEN],
+                               const uint8_t shared[32], uint8_t out[SESSION_KEY_LEN]) {
+    static const char info[] = "flowmic v4 session";
     uint8_t salt[CLIENT_NONCE_LEN + DEVICE_NONCE_LEN];
     memcpy(salt, client_nonce, CLIENT_NONCE_LEN);
     memcpy(salt + CLIENT_NONCE_LEN, s_device_nonce, DEVICE_NONCE_LEN);
-    const mbedtls_md_info_t *md = sha256_info();
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
     if (!md) return false;
     uint8_t prk[32];
-    int rc = mbedtls_md_hmac(md, salt, sizeof(salt), s_psk, PSK_LEN, prk);
+    int rc = mbedtls_md_hmac(md, salt, sizeof(salt), shared, 32, prk);
     if (rc != 0) return false;
     uint8_t expand[sizeof(info) - 1 + 1];
     memcpy(expand, info, sizeof(info) - 1);
@@ -735,7 +718,8 @@ static bool session_key_derive(const uint8_t client_nonce[CLIENT_NONCE_LEN], uin
     return rc == 0;
 }
 
-// 12-byte GCM IV: 2-char stream prefix ('A','C' ack / 'A','U' audio), 2 zeros, uint64 LE seq.
+// 12-byte GCM IV: 2-char stream prefix ('A','C' ACK, 'A','U' audio, 'A','E' enter,
+// 'A','X' cancel), 2 zeros, uint64 LE seq. Prefixes must stay distinct per direction/key.
 static void gcm_iv(uint8_t iv[12], char stream0, char stream1, uint32_t seq) {
     iv[0] = (uint8_t)stream0;
     iv[1] = (uint8_t)stream1;
@@ -873,6 +857,7 @@ static bool wifi_connect_best(void) {
         for (unsigned j = 0; j < s_wifi_nets.count; j++) {
             if (recs[i].ssid[0] &&
                 strcmp((const char *)recs[i].ssid, s_wifi_nets.nets[j].ssid) == 0 &&
+                recs[i].authmode >= WIFI_AUTH_WPA2_PSK &&
                 recs[i].rssi > best_rssi) {
                 best_net = (int)j;
                 best_rssi = recs[i].rssi;
@@ -887,6 +872,10 @@ static bool wifi_connect_best(void) {
     wifi_config_t cfg = {0};
     strlcpy((char *)cfg.sta.ssid, s_wifi_nets.nets[best_net].ssid, sizeof cfg.sta.ssid);
     strlcpy((char *)cfg.sta.password, s_wifi_nets.nets[best_net].pass, sizeof cfg.sta.password);
+    // Refuse open/WEP/WPA1 downgrade; accept WPA2/WPA3 and enable PMF when the AP supports it.
+    cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    cfg.sta.pmf_cfg.capable = true;
+    cfg.sta.pmf_cfg.required = false;
     err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "wifi set_config failed: %s", esp_err_to_name(err));
@@ -943,38 +932,83 @@ static bool unhex_token(const char *hex, char *out, size_t cap) {
     return true;
 }
 
-// Runtime Wi-Fi provisioning over the USB console, e.g.:
-//   FLOWMIC_WIFI <hex(ssid)> <hex(password)>
-// The credential is written only to this device's NVS namespace ("wifi"); it is
-// not compiled into the firmware, and survives normal reflashes. `--erase` wipes it.
+static bool unhex_fixed(const char *hex, uint8_t *out, size_t len) {
+    if (strlen(hex) != len * 2) return false;
+    for (size_t i = 0; i < len; i++) {
+        const int hi = hex_val(hex[i * 2]);
+        const int lo = hex_val(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static void hex_encode(const uint8_t *in, size_t len, char *out) {
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        out[i * 2] = digits[in[i] >> 4];
+        out[i * 2 + 1] = digits[in[i] & 0x0f];
+    }
+    out[len * 2] = '\0';
+}
+
+// Runtime provisioning over the trusted physical USB console:
+//   FLOWMIC_WIFI <hex(ssid)> <hex(password)>   store Wi-Fi credentials in NVS ("wifi")
+//   FLOWMIC_PAIR <hex(mac_pub)>                pin/replace the computer's P-256 public key
+// The device stores no computer secret: only its own private key, the computer's public
+// key, and Wi-Fi credentials. Wi-Fi and pairing survive normal reflashes; `--erase` wipes them.
 static void wifi_provision_task(void *arg) {
     (void)arg;
+    // The default USB Serial/JTAG VFS path drops console input until the interrupt-driven
+    // driver is installed and selected; without this fgets(stdin) never sees provisioning lines.
+    usb_serial_jtag_driver_config_t usj_cfg = {.rx_buffer_size = 1024, .tx_buffer_size = 1024};
+    const esp_err_t usj_err = usb_serial_jtag_driver_install(&usj_cfg);
+    if (usj_err == ESP_OK) {
+        usb_serial_jtag_vfs_use_driver();
+        ESP_LOGI(TAG, "usb provisioning console ready");
+    } else {
+        ESP_LOGW(TAG, "usb provisioning console unavailable: %s", esp_err_to_name(usj_err));
+    }
     setvbuf(stdin, NULL, _IONBF, 0);
     char line[384];
     while (fgets(line, sizeof line, stdin)) {
         char *save = NULL;
         char *cmd = strtok_r(line, " \t\r\n", &save);
-        char *ssid_hex = strtok_r(NULL, " \t\r\n", &save);
-        char *pass_hex = strtok_r(NULL, " \t\r\n", &save);
+        char *arg1 = strtok_r(NULL, " \t\r\n", &save);
+        char *arg2 = strtok_r(NULL, " \t\r\n", &save);
         if (!cmd) continue;
-        if (strcmp(cmd, "FLOWMIC_WIFI") != 0) continue;
-        char ssid[33] = {0};
-        char pass[65] = {0};
-        const bool ok = ssid_hex && pass_hex &&
-                        unhex_token(ssid_hex, ssid, sizeof ssid) &&
-                        unhex_token(pass_hex, pass, sizeof pass) &&
-                        strlen(ssid) >= 1 && strlen(ssid) <= 32 &&
-                        strlen(pass) >= 8 && strlen(pass) <= 63;
-        if (!ok) {
-            printf("FLOWMIC_WIFI_ERR\n");
+        if (strcmp(cmd, "FLOWMIC_WIFI") == 0) {
+            char ssid[33] = {0};
+            char pass[65] = {0};
+            const bool ok = arg1 && arg2 &&
+                            unhex_token(arg1, ssid, sizeof ssid) &&
+                            unhex_token(arg2, pass, sizeof pass) &&
+                            strlen(ssid) >= 1 && strlen(ssid) <= 32 &&
+                            strlen(pass) >= 8 && strlen(pass) <= 63;
+            if (!ok) {
+                printf("FLOWMIC_WIFI_ERR\n");
+                fflush(stdout);
+                continue;
+            }
+            if (wifi_store_upsert(ssid, pass)) wifi_store_save();
+            ESP_LOGI(TAG, "wifi: provisioned network (%u saved)", (unsigned)s_wifi_nets.count);
+            printf("FLOWMIC_WIFI_OK\n");
             fflush(stdout);
-            continue;
+            if (s_wifi_mgr) xTaskNotifyGive(s_wifi_mgr);
+        } else if (strcmp(cmd, "FLOWMIC_PAIR") == 0) {
+            uint8_t mac_pub[MAC_PUB_LEN] = {0};
+            const uint8_t *dev_pub = identity_device_pub();
+            if (!arg1 || arg2 || !dev_pub || !unhex_fixed(arg1, mac_pub, sizeof mac_pub) ||
+                !identity_pair_mac(mac_pub)) {
+                printf("FLOWMIC_PAIR_ERR\n");
+                fflush(stdout);
+                continue;
+            }
+            char dev_hex[MAC_PUB_LEN * 2 + 1];
+            hex_encode(dev_pub, MAC_PUB_LEN, dev_hex);
+            printf("FLOWMIC_PAIR_OK %s\n", dev_hex);
+            fflush(stdout);
         }
-        if (wifi_store_upsert(ssid, pass)) wifi_store_save();
-        ESP_LOGI(TAG, "wifi: provisioned network (%u saved)", (unsigned)s_wifi_nets.count);
-        printf("FLOWMIC_WIFI_OK\n");
-        fflush(stdout);
-        if (s_wifi_mgr) xTaskNotifyGive(s_wifi_mgr);
     }
     vTaskDelete(NULL);
 }
@@ -987,6 +1021,9 @@ static void wifi_init(void) {
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL));
     wifi_config_t cfg = {0};
+    cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    cfg.sta.pmf_cfg.capable = true;
+    cfg.sta.pmf_cfg.required = false;
     if (s_wifi_nets.count) {
         strlcpy((char *)cfg.sta.ssid, s_wifi_nets.nets[0].ssid, sizeof(cfg.sta.ssid));
         strlcpy((char *)cfg.sta.password, s_wifi_nets.nets[0].pass, sizeof(cfg.sta.password));
@@ -1023,12 +1060,21 @@ static void net_task(void *arg) {
     uint8_t last_client[CLIENT_NONCE_LEN];
     bool have_client = false;
     uint32_t last_sub_seq = 0;
-    bool bad_auth_logged = false;
     bool bad_sig_logged = false;
     bool unknown_pc_logged = false;
+    bool unpaired_logged = false;
+
+    // Per-boot ephemeral ECDH key; private half stays in RAM only.
+    uint8_t dev_eph_priv[EPH_PRIV_LEN];
+    uint8_t dev_eph_pub[MAC_PUB_LEN];
+    if (!identity_ecdh_keygen(dev_eph_priv, dev_eph_pub)) {
+        ESP_LOGE(TAG, "ephemeral key init failed");
+        vTaskDelete(NULL);
+        return;
+    }
 
     for (;;) {
-        uint8_t buf[256];
+        uint8_t buf[384];
         struct sockaddr_in from;
         socklen_t from_len = sizeof(from);
         const int n = recvfrom(s_sock, buf, sizeof(buf), 0, (struct sockaddr *)&from, &from_len);
@@ -1040,30 +1086,17 @@ static void net_task(void *arg) {
         }
 
         const uint8_t *client_nonce = buf + sizeof(pkt_hdr_t);
-        const uint8_t *mac_pub = client_nonce + CLIENT_NONCE_LEN;
-        const uint8_t *hmac = mac_pub + MAC_PUB_LEN;
-        const uint8_t *sig_mac = hmac + SUB_HMAC_LEN;
+        const uint8_t *mac_eph_pub = client_nonce + CLIENT_NONCE_LEN;
+        const uint8_t *mac_pub = mac_eph_pub + MAC_PUB_LEN;
+        const uint8_t *sig_mac = mac_pub + MAC_PUB_LEN;
 
-        // hmac_psk = HMAC-SHA256(PSK, "ESPMSUB3" || header || client_nonce || mac_pub)
-        uint8_t mac_input[8 + sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN];
-        memcpy(mac_input, "ESPMSUB3", 8);
-        memcpy(mac_input + 8, buf, sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN);
-        uint8_t mac[SUB_HMAC_LEN];
-        hmac_sha256(mac_input, sizeof(mac_input), mac);
-        if (mbedtls_ct_memcmp(mac, hmac, SUB_HMAC_LEN) != 0) {
-            if (!bad_auth_logged) {
-                ESP_LOGW(TAG, "subscribe rejected: bad auth");
-                bad_auth_logged = true;
-            }
-            continue;
-        }
-        bad_auth_logged = false;
-
-        // sig_mac over "ESPMHELLO3" || header || client_nonce || mac_pub
-        uint8_t hello_t[10 + sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN];
-        memcpy(hello_t, "ESPMHELLO3", 10);
-        memcpy(hello_t + 10, buf, sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN);
-        if (!identity_verify(mac_pub, hello_t, sizeof(hello_t), sig_mac)) {
+        // sig_mac over "FMICHELLO4" || header || client_nonce || mac_eph_pub || mac_pub.
+        uint8_t hello_t[10 + sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN + MAC_PUB_LEN];
+        size_t hello_off = 0;
+        memcpy(hello_t + hello_off, "FMICHELLO4", 10); hello_off += 10;
+        memcpy(hello_t + hello_off, buf, sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN + MAC_PUB_LEN);
+        hello_off += sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN + MAC_PUB_LEN;
+        if (!identity_verify(mac_pub, hello_t, hello_off, sig_mac)) {
             if (!bad_sig_logged) {
                 ESP_LOGW(TAG, "subscribe rejected: bad signature");
                 bad_sig_logged = true;
@@ -1072,29 +1105,39 @@ static void net_task(void *arg) {
         }
         bad_sig_logged = false;
 
-        // Replay guard: same client nonce must use a strictly newer seq.
-        if (have_client && memcmp(last_client, client_nonce, CLIENT_NONCE_LEN) == 0 && in->seq <= last_sub_seq) continue;
-
-        // Pinning: paired device only answers its pinned computer; unpaired auto-pairs
-        // on the first PSK-HMAC + ECDSA-authenticated HELLO (no human step).
-        if (identity_is_paired()) {
-            if (!identity_mac_matches(mac_pub)) {
-                if (!unknown_pc_logged) {
-                    char fp[IDENTITY_FP_LEN];
-                    identity_fingerprint(mac_pub, fp);
-                    ESP_LOGW(TAG, "subscribe rejected: unpaired computer %s", fp);
-                    unknown_pc_logged = true;
-                }
-                continue;
+        // Pairing is established out-of-band over trusted USB (FLOWMIC_PAIR); never TOFU
+        // over Wi-Fi. Only the pinned computer key is accepted.
+        if (!identity_is_paired()) {
+            if (!unpaired_logged) {
+                ESP_LOGW(TAG, "subscribe rejected: device not paired (run scripts/pair-device.sh over USB)");
+                unpaired_logged = true;
             }
-        } else if (!identity_pair_mac(mac_pub)) {
-            ESP_LOGW(TAG, "pairing failed");
+            continue;
+        }
+        if (!identity_mac_matches(mac_pub)) {
+            if (!unknown_pc_logged) {
+                char fp[IDENTITY_FP_LEN];
+                identity_fingerprint(mac_pub, fp);
+                ESP_LOGW(TAG, "subscribe rejected: unpaired computer %s", fp);
+                unknown_pc_logged = true;
+            }
             continue;
         }
         unknown_pc_logged = false;
+        unpaired_logged = false;
 
-        uint8_t key[PSK_LEN];
-        if (!session_key_derive(client_nonce, key)) {
+        // Replay guard: same client nonce must use a strictly newer seq.
+        if (have_client && memcmp(last_client, client_nonce, CLIENT_NONCE_LEN) == 0 && in->seq <= last_sub_seq) continue;
+
+        uint8_t shared[32];
+        if (!identity_ecdh_shared(dev_eph_priv, mac_eph_pub, shared)) {
+            ESP_LOGW(TAG, "subscribe rejected: invalid ephemeral key");
+            continue;
+        }
+        uint8_t key[SESSION_KEY_LEN];
+        const bool derived = session_key_derive(client_nonce, shared, key);
+        mbedtls_platform_zeroize(shared, sizeof(shared));
+        if (!derived) {
             ESP_LOGW(TAG, "session key derive failed");
             continue;
         }
@@ -1103,7 +1146,7 @@ static void net_task(void *arg) {
         const bool changed = s_peer.sin_addr.s_addr != from.sin_addr.s_addr || s_peer.sin_port != from.sin_port;
         s_peer = from;
         s_peer_seen_us = now;
-        memcpy(s_session_key, key, PSK_LEN);
+        memcpy(s_session_key, key, SESSION_KEY_LEN);
         s_session_valid = true;
         atomic_fetch_add(&s_session_gen, 1);
         xSemaphoreGive(s_peer_lock);
@@ -1116,17 +1159,19 @@ static void net_task(void *arg) {
         }
         last_sub_us = now;
 
-        // ACK: header || client_nonce || device_nonce || dev_pub || sig_dev || GCM tag.
+        // ACK: header || client_nonce || device_nonce || dev_eph_pub || dev_pub || sig_dev || GCM tag.
         uint8_t ack[ACK_PACKET_LEN];
         pkt_hdr_t *ah = (pkt_hdr_t *)ack;
         hdr_fill(ah, PKT_ACK, 0, ack_seq);
         uint8_t *ack_cn = ack + sizeof(pkt_hdr_t);
         uint8_t *ack_dn = ack_cn + CLIENT_NONCE_LEN;
-        uint8_t *ack_devpub = ack_dn + DEVICE_NONCE_LEN;
+        uint8_t *ack_dev_eph = ack_dn + DEVICE_NONCE_LEN;
+        uint8_t *ack_devpub = ack_dev_eph + MAC_PUB_LEN;
         uint8_t *ack_sig = ack_devpub + MAC_PUB_LEN;
         uint8_t *ack_tag = ack_sig + SIG_FIELD_LEN;
         memcpy(ack_cn, client_nonce, CLIENT_NONCE_LEN);
         memcpy(ack_dn, s_device_nonce, DEVICE_NONCE_LEN);
+        memcpy(ack_dev_eph, dev_eph_pub, MAC_PUB_LEN);
         const uint8_t *dev_pub = identity_device_pub();
         if (!dev_pub) {
             ESP_LOGE(TAG, "ack failed: device identity unavailable");
@@ -1134,13 +1179,17 @@ static void net_task(void *arg) {
         }
         memcpy(ack_devpub, dev_pub, MAC_PUB_LEN);
 
-        // sig_dev over "ESPMACK3" || header || client_nonce || device_nonce || dev_pub || mac_pub
-        uint8_t ack_t[8 + sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + DEVICE_NONCE_LEN + MAC_PUB_LEN + MAC_PUB_LEN];
+        // sig_dev over "FMICACK4" || header || client_nonce || device_nonce ||
+        // mac_eph_pub || dev_eph_pub || dev_pub || mac_pub.
+        uint8_t ack_t[8 + sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + DEVICE_NONCE_LEN +
+                      MAC_PUB_LEN + MAC_PUB_LEN + MAC_PUB_LEN + MAC_PUB_LEN];
         size_t off = 0;
-        memcpy(ack_t + off, "ESPMACK3", 8); off += 8;
+        memcpy(ack_t + off, "FMICACK4", 8); off += 8;
         memcpy(ack_t + off, ack, sizeof(pkt_hdr_t)); off += sizeof(pkt_hdr_t);
         memcpy(ack_t + off, client_nonce, CLIENT_NONCE_LEN); off += CLIENT_NONCE_LEN;
         memcpy(ack_t + off, s_device_nonce, DEVICE_NONCE_LEN); off += DEVICE_NONCE_LEN;
+        memcpy(ack_t + off, mac_eph_pub, MAC_PUB_LEN); off += MAC_PUB_LEN;
+        memcpy(ack_t + off, dev_eph_pub, MAC_PUB_LEN); off += MAC_PUB_LEN;
         memcpy(ack_t + off, dev_pub, MAC_PUB_LEN); off += MAC_PUB_LEN;
         memcpy(ack_t + off, mac_pub, MAC_PUB_LEN); off += MAC_PUB_LEN;
         if (!identity_sign(ack_t, off, ack_sig)) {
@@ -1156,7 +1205,7 @@ static void net_task(void *arg) {
         xSemaphoreTake(s_gcm_lock, portMAX_DELAY);
         // Re-init before re-keying; see audio_task: HW GCM caches H per context until init.
         mbedtls_gcm_init(&s_gcm_ack);
-        const int gcm_rc = mbedtls_gcm_setkey(&s_gcm_ack, MBEDTLS_CIPHER_ID_AES, key, PSK_LEN * 8) == 0
+        const int gcm_rc = mbedtls_gcm_setkey(&s_gcm_ack, MBEDTLS_CIPHER_ID_AES, key, SESSION_KEY_LEN * 8) == 0
                                ? mbedtls_gcm_crypt_and_tag(&s_gcm_ack, MBEDTLS_GCM_ENCRYPT, 0, iv, sizeof(iv), ack, ACK_AAD_LEN,
                                                            &dummy, &dummy, GCM_TAG_LEN, ack_tag)
                                : -1;
@@ -2004,10 +2053,6 @@ void app_main(void) {
     s_gcm_lock = xSemaphoreCreateMutex();
     mbedtls_gcm_init(&s_gcm_ack);
     mbedtls_gcm_init(&s_gcm_audio);
-    if (!psk_load()) {
-        ESP_LOGE(TAG, "FLOWMIC_PSK in wifi_secrets.h must be 64 hex characters");
-        abort();
-    }
     if (!identity_init()) {
         ESP_LOGE(TAG, "device identity init failed");
         abort();

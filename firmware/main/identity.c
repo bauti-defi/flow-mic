@@ -1,5 +1,5 @@
-// Flow Mic v3 device identity and ECDSA P-256 crypto helpers.
-// See identity.h and docs/protocol-v3.md for the wire formats and NVS layout.
+// Flow Mic v4 device identity, ECDSA P-256 and ECDH helpers.
+// See identity.h and docs/protocol-v4.md for the wire formats and NVS layout.
 
 #include "identity.h"
 
@@ -7,7 +7,9 @@
 
 #include "esp_log.h"
 #include "esp_random.h"
+#include "freertos/FreeRTOS.h"
 #include "mbedtls/constant_time.h"
+#include "mbedtls/ecdh.h"
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/ecp.h"
 #include "mbedtls/entropy.h"
@@ -33,6 +35,7 @@ static bool s_ready;
 static bool s_paired;
 static uint8_t s_dev_pub[PUB_LEN];
 static uint8_t s_mac_pub[PUB_LEN];
+static portMUX_TYPE s_pin_mux = portMUX_INITIALIZER_UNLOCKED;
 static mbedtls_ecp_group s_grp;
 static mbedtls_mpi s_half_n;
 static mbedtls_ecdsa_context s_dev_key;
@@ -325,24 +328,36 @@ const uint8_t *identity_device_pub(void)
 
 bool identity_is_paired(void)
 {
-    return s_ready && s_paired;
+    taskENTER_CRITICAL(&s_pin_mux);
+    const bool paired = s_ready && s_paired;
+    taskEXIT_CRITICAL(&s_pin_mux);
+    return paired;
 }
 
 bool identity_mac_pub(uint8_t out[PUB_LEN])
 {
-    if (!s_ready || !s_paired || out == NULL) {
+    if (out == NULL) {
         return false;
     }
-    memcpy(out, s_mac_pub, PUB_LEN);
-    return true;
+    taskENTER_CRITICAL(&s_pin_mux);
+    const bool paired = s_ready && s_paired;
+    if (paired) {
+        memcpy(out, s_mac_pub, PUB_LEN);
+    }
+    taskEXIT_CRITICAL(&s_pin_mux);
+    return paired;
 }
 
 bool identity_mac_matches(const uint8_t mac_pub[PUB_LEN])
 {
-    if (!s_ready || !s_paired || mac_pub == NULL) {
+    if (mac_pub == NULL) {
         return false;
     }
-    return mbedtls_ct_memcmp(s_mac_pub, mac_pub, PUB_LEN) == 0;
+    taskENTER_CRITICAL(&s_pin_mux);
+    const bool paired = s_ready && s_paired;
+    const bool match = paired && mbedtls_ct_memcmp(s_mac_pub, mac_pub, PUB_LEN) == 0;
+    taskEXIT_CRITICAL(&s_pin_mux);
+    return match;
 }
 
 bool identity_pair_mac(const uint8_t mac_pub[PUB_LEN])
@@ -358,12 +373,11 @@ bool identity_pair_mac(const uint8_t mac_pub[PUB_LEN])
         ESP_LOGW(TAG, "pair rejected: invalid computer pubkey");
         return false;
     }
-    if (s_paired) {
-        if (mbedtls_ct_memcmp(s_mac_pub, mac_pub, PUB_LEN) == 0) {
-            return true;
-        }
-        ESP_LOGW(TAG, "pair rejected: already paired with another computer");
-        return false;
+    taskENTER_CRITICAL(&s_pin_mux);
+    const bool already_pinned = s_paired && mbedtls_ct_memcmp(s_mac_pub, mac_pub, PUB_LEN) == 0;
+    taskEXIT_CRITICAL(&s_pin_mux);
+    if (already_pinned) {
+        return true;
     }
 
     nvs_handle_t nvs = 0;
@@ -382,13 +396,87 @@ bool identity_pair_mac(const uint8_t mac_pub[PUB_LEN])
         ESP_LOGE(TAG, "pair persist failed: %s", esp_err_to_name(err));
         return false;
     }
+    taskENTER_CRITICAL(&s_pin_mux);
     memcpy(s_mac_pub, mac_pub, PUB_LEN);
     s_paired = true;
+    taskEXIT_CRITICAL(&s_pin_mux);
 
     char fp[IDENTITY_FP_LEN];
     identity_fingerprint(mac_pub, fp);
     ESP_LOGI(TAG, "paired with computer %s", fp);
     return true;
+}
+
+bool identity_ecdh_keygen(uint8_t priv[PRIV_LEN], uint8_t pub[PUB_LEN])
+{
+    if (!s_ready || priv == NULL || pub == NULL) {
+        return false;
+    }
+    mbedtls_ecp_keypair kp;
+    mbedtls_ecp_keypair_init(&kp);
+    bool ok = false;
+    uint8_t raw[PRIV_LEN];
+    memset(raw, 0, sizeof(raw));
+    if (mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, &kp, identity_rng, NULL) != 0) {
+        ESP_LOGE(TAG, "ephemeral key generation failed");
+        goto cleanup;
+    }
+    size_t olen = 0;
+    size_t plen = 0;
+    if (mbedtls_ecp_write_key_ext(&kp, &olen, raw, sizeof(raw)) != 0 || olen != PRIV_LEN ||
+        mbedtls_ecp_write_public_key(&kp, MBEDTLS_ECP_PF_UNCOMPRESSED, &plen, pub, PUB_LEN) != 0 ||
+        plen != PUB_LEN) {
+        ESP_LOGE(TAG, "ephemeral key export failed");
+        goto cleanup;
+    }
+    {
+        mbedtls_ecp_point Q;
+        mbedtls_ecp_point_init(&Q);
+        const bool valid = point_read(&s_grp, pub, &Q);
+        mbedtls_ecp_point_free(&Q);
+        if (!valid) {
+            goto cleanup;
+        }
+    }
+    memcpy(priv, raw, PRIV_LEN);
+    ok = true;
+
+cleanup:
+    mbedtls_platform_zeroize(raw, sizeof(raw));
+    mbedtls_ecp_keypair_free(&kp);
+    return ok;
+}
+
+bool identity_ecdh_shared(const uint8_t priv[PRIV_LEN], const uint8_t peer_pub[PUB_LEN],
+                          uint8_t out[32])
+{
+    if (!s_ready || priv == NULL || peer_pub == NULL || out == NULL) {
+        return false;
+    }
+    mbedtls_ecp_point Q;
+    mbedtls_mpi d, z;
+    mbedtls_ecp_point_init(&Q);
+    mbedtls_mpi_init(&d);
+    mbedtls_mpi_init(&z);
+    bool ok = false;
+    if (!point_read(&s_grp, peer_pub, &Q)) {
+        goto cleanup;
+    }
+    if (mbedtls_mpi_read_binary(&d, priv, PRIV_LEN) != 0 ||
+        mbedtls_ecp_check_privkey(&s_grp, &d) != 0 ||
+        mbedtls_ecdh_compute_shared(&s_grp, &z, &Q, &d, identity_rng, NULL) != 0) {
+        goto cleanup;
+    }
+    if (mbedtls_mpi_write_binary(&z, out, 32) != 0) {
+        goto cleanup;
+    }
+    ok = true;
+
+cleanup:
+    mbedtls_mpi_free(&z);
+    mbedtls_mpi_free(&d);
+    mbedtls_ecp_point_free(&Q);
+    return ok;
 }
 
 bool identity_sign(const uint8_t *msg, size_t len, uint8_t sig[SIG_LEN])

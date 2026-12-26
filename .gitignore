@@ -2,7 +2,6 @@ firmware/build/
 firmware/managed_components/
 firmware/sdkconfig
 firmware/sdkconfig.old
-firmware/main/wifi_secrets.h
 mac/build/
 mac/driver/build/
 .DS_Store

@@ -1,17 +1,13 @@
-idf_component_register(SRCS "main.c" "identity.c" "wakeword.c" INCLUDE_DIRS ".")
-# main depends on every component implicitly; just add mbedtls (built into ESP-IDF).
-target_link_libraries(${COMPONENT_LIB} PRIVATE mbedtls)
+idf_component_register(SRCS "main.c" "identity.c" "wakeword.c" INCLUDE_DIRS "."
+                    PRIV_REQUIRES
+                        esp_driver_gpio esp_driver_i2c esp_driver_i2s esp_driver_spi
+                        esp_driver_usb_serial_jtag
+                        esp_adc esp_lcd esp_wifi esp_netif esp_event esp_timer
+                        nvs_flash mbedtls mdns lwip espressif__esp_codec_dev
+                        esp_system esp_hw_support heap log)
 
-# Wi-Fi credentials live outside the repo (default ~/.config/flowmic/wifi_secrets.h, mode 0600).
-if(DEFINED ENV{FLOWMIC_SECRETS_DIR})
-    set(FLOWMIC_SECRETS_DIR "$ENV{FLOWMIC_SECRETS_DIR}")
-else()
-    set(FLOWMIC_SECRETS_DIR "$ENV{HOME}/.config/flowmic")
-endif()
-if(NOT EXISTS "${FLOWMIC_SECRETS_DIR}/wifi_secrets.h")
-    message(FATAL_ERROR "Missing ${FLOWMIC_SECRETS_DIR}/wifi_secrets.h (defines FLOWMIC_PSK)")
-endif()
-target_include_directories(${COMPONENT_LIB} PRIVATE "${FLOWMIC_SECRETS_DIR}")
+# No build-time secrets: Wi-Fi credentials and the paired computer public key are provisioned
+# over USB serial (FLOWMIC_WIFI / FLOWMIC_PAIR) and stored in device NVS.
 
 # Bench builds only: `idf.py -DFLOWMIC_SELFTEST=1 build` simulates push-to-talk on a timer.
 if(FLOWMIC_SELFTEST)

@@ -55,17 +55,19 @@ Fresh device (or one you wiped)? From a clean machine, the whole path is below. 
 ```sh
 git clone https://github.com/bauti-defi/flow-mic.git
 cd flow-mic
-./scripts/setup-wifi.sh                 # queues Wi-Fi + writes PSK to ~/.config/flowmic (outside repo)
+./scripts/setup-wifi.sh                 # queues Wi-Fi in ~/.config/flowmic (outside repo)
 ./scripts/flash-firmware.sh --erase     # --erase wipes the device, flashes, and provisions Wi-Fi over USB
 ./mac/driver/build.sh && ./mac/driver/install.sh
-./mac/install-receiver.sh
+./mac/install-receiver.sh               # installs the login agent (mac_key is created on first pair)
+./scripts/pair-device.sh                # trusted USB pairing: pins computer key on device and device key on Mac
 ```
 
-The firmware is built **per user** because the 32-byte PSK is compiled into it — never share a built
-`.bin` or your `~/.config/flowmic` directory. Wi-Fi passwords are **not** compiled into the
-firmware: they are sent over USB after flashing and stored only on the device, which remembers them
-for future reflashes. The sections below explain each step, including how to install ESP-IDF and
-grant the macOS permissions.
+The firmware contains **no secrets** (no PSK or Wi-Fi password compiled in) and can be rebuilt by
+anyone. Wi-Fi passwords are sent over the trusted USB serial console after flashing and stored only
+on the device, which remembers them for future reflashes. Pairing is also done over USB, so the
+device never stores a computer private key or shared secret and another Mac can pair it later
+without reading your data. The sections below explain each step, including how to install ESP-IDF
+and grant the macOS permissions.
 
 ### 1. ESP-IDF (one time)
 
@@ -93,13 +95,10 @@ To restore the original firmware later:
 ./scripts/setup-wifi.sh
 ```
 
-This writes `~/.config/flowmic/wifi_secrets.h` (only the PSK), `~/.config/flowmic/psk`, and a
-pending queue in `~/.config/flowmic/wifi_networks` (all mode 0600, dir 0700), outside the repo.
-`psk` is a random 32-byte pre-shared key (64 hex chars) shared by the firmware and the receiver for
-encrypting the link; re-running the script keeps an existing `psk`. The firmware build reads the
-header from that directory, or from `$FLOWMIC_SECRETS_DIR`. Never put credentials in the repo. For
-unattended setup, pass `FLOWMIC_WIFI_SSID` and `FLOWMIC_WIFI_PASS` in the environment instead of
-typing them.
+This writes a pending queue in `~/.config/flowmic/wifi_networks` (mode 0600, dir 0700), outside
+the repo. There is no PSK or other compiled secret; if a legacy `psk`/`wifi_secrets.h` exists it is
+unused and can be deleted. Never put credentials in the repo. For unattended setup, pass
+`FLOWMIC_WIFI_SSID` and `FLOWMIC_WIFI_PASS` in the environment instead of typing them.
 
 Wi-Fi passwords are provisioned at runtime, not compiled in: after flashing,
 `scripts/flash-firmware.sh` sends the queued credentials over the USB serial console. The firmware
@@ -138,8 +137,8 @@ To watch the device log, run `idf.py -p /dev/cu.usbmodemXXXX monitor` (Ctrl-] ex
 serial port resets the board. If you flash over a previously built firmware and changed
 `sdkconfig.defaults`, delete `firmware/sdkconfig` so the defaults are applied again.
 
-Firmware and receiver speak protocol v3 only (mutual pinned handshake); they are not compatible
-with v2. Update and reflash both together.
+Firmware and receiver speak protocol v4 only (USB-pinned identities + ephemeral ECDH); they are
+not compatible with v3. Update and reflash both together.
 
 ### 5. Install the virtual microphone (Mac)
 
@@ -161,8 +160,21 @@ verifies the exact upstream commit.
 This builds `mac/receiver/main.swift` and installs it as a login agent (`com.flowmic.receiver`),
 which starts at login and restarts if it crashes. Logs go to `~/Library/Logs/flowmic.log`.
 
-The receiver needs the PSK from `~/.config/flowmic/psk` (or `FLOWMIC_PSK=<64 hex>`); it logs a clear
-error and exits if the key is missing or malformed.
+On first run or pairing it creates `~/.config/flowmic/mac_key` (the computer's P-256 identity key,
+mode 0600). The receiver logs a fatal error and exits until a device is paired
+and `~/.config/flowmic/device_pub` exists; run `./scripts/pair-device.sh` with the device plugged in
+over USB after installing the receiver (it writes both pins, then restarts the receiver agent):
+
+```sh
+./scripts/pair-device.sh                 # auto-detects one USB serial port
+./scripts/pair-device.sh /dev/cu.usbmodemXXXX
+```
+
+Pairing sends `FLOWMIC_PAIR <hex(mac_pub)>` over trusted USB; the device pins your computer's public
+key and returns its own public key, which the script saves to
+`~/.config/flowmic/device_pub`. No computer private key or shared secret is stored on the device.
+Re-running the script re-pairs the same computer (e.g. after `--erase` or a new device identity), and
+another Mac can pair the device over USB without extracting anything from this Mac.
 
 On first run, macOS asks for two permissions:
 
@@ -340,10 +352,13 @@ The firmware defaults to the Waveshare ESP32-S3-Touch-LCD-1.54 pinout. To port i
 - **Receiver after a device reboot drops audio silently.** Fixed: a new device nonce/session resets
   the audio and ENTER replay windows. If you see `dropped N replayed/out-of-order audio packet(s)` in
   the log, check for Wi-Fi packet reordering or a duplicate sender.
-- **`subscribe rejected: unpaired computer` on the device, or `rejected: unknown device` in the receiver log.**
-  The Mac's `mac_key` or the device's NVS pairing no longer matches. Re-pair by erasing the device
-  NVS (`./scripts/flash-firmware.sh --erase`) and deleting `~/.config/flowmic/device_pub` on the Mac
-  (erasing NVS also resets the wake-word setting to its default).
+- **`subscribe rejected: device not paired` / `subscribe rejected: unpaired computer` on the device,
+  or `rejected: unknown device` in the receiver log.** The device is unpaired, erased, or paired
+  with a different computer. Plug it in over USB and run `./scripts/pair-device.sh` (it updates
+  `~/.config/flowmic/device_pub` and restarts the receiver). If the receiver log says
+  `fatal: no paired device`, pairing has not been run since install or `device_pub` was deleted.
+  For `--erase`, re-provision Wi-Fi and pair again; erasing NVS also resets wake-word settings and
+  generates a new device identity.
 - **PLUS button doesn't press Enter.** The receiver logs `enter key: Accessibility permission
   missing` if PostEvent access was revoked (see above). On the device, `enter ignored: no session`
   means the receiver is not connected/authenticated; a successful tap logs `enter sent` on the
@@ -355,30 +370,40 @@ The firmware defaults to the Waveshare ESP32-S3-Touch-LCD-1.54 pinout. To port i
 
 ## Security model
 
-Full byte layout: `docs/protocol-v3.md`. Local-audit notes: `SECURITY.md`.
+Full byte layout: `docs/protocol-v4.md`. Local-audit notes: `SECURITY.md`.
 
-The link uses protocol v3: a mutually authenticated handshake with pinned P-256 identities on top
-of the 32-byte PSK (`~/.config/flowmic/psk`, compiled into firmware from `wifi_secrets.h`).
+The link uses protocol v4: USB-pinned P-256 identities authenticate **ephemeral ECDH** keys, and
+AES-256-GCM encrypts every audio/command packet. There is **no PSK or shared secret** in firmware
+or on the device. Without physical USB access, an attacker cannot pair, MITM, or decrypt traffic;
+a Wi-Fi sniffer only sees ciphertext and fixed-size headers.
 
-- **Identities:** the device generates a P-256 key once and keeps it in NVS; the Mac generates one
-  in `~/.config/flowmic/mac_key` (0600). On the first valid handshake the device pins the
-  computer's public key (NVS) and the Mac pins the device's public key
-  (`~/.config/flowmic/device_pub`, 0600). This is automatic (no button press); it is safe because
-  the handshake still requires the PSK.
-- **SUBSCRIBE** (Mac → device): 197 bytes = header (12) ‖ client nonce (16) ‖ Mac pubkey (65) ‖
-  HMAC-SHA256(32, key PSK, `"ESPMSUB3"‖header‖nonce‖mac_pub`) ‖ ECDSA P-256 signature (72-byte
-  field, over `"ESPMHELLO3"‖header‖nonce‖mac_pub`). The device verifies HMAC, signature, pin (or
-  auto-pairs the first computer) and replay sequence.
-- **Session key:** HKDF-SHA256(ikm = PSK, salt = client nonce ‖ device nonce, info =
-  `"flowmic v3 session"`). The device nonce is fresh per boot.
-- **ACK** (device → Mac): 197 bytes = header (12) ‖ client nonce (16) ‖ device nonce (16) ‖
-  device pubkey (65) ‖ ECDSA P-256 signature (72, over
-  `"ESPMACK3"‖header‖nonce‖dn‖dev_pub‖mac_pub`) ‖ AES-256-GCM tag (16, empty plaintext,
-  AAD = bytes 0..180). The Mac verifies the tag, the signature, and the pinned device key — a
-  different device, even one that knows the PSK, is rejected and cannot replace the session.
+- **Identities and pairing:** the device generates a P-256 key once and keeps the private key in
+  NVS; the Mac generates one in `~/.config/flowmic/mac_key` (0600). `./scripts/pair-device.sh`
+  sends the computer's public key over trusted USB (`FLOWMIC_PAIR <hex(mac_pub)>`); the device pins
+  it in NVS (replacing any previous computer) and returns its public key
+  (`FLOWMIC_PAIR_OK <hex(dev_pub)>`), which the script saves to
+  `~/.config/flowmic/device_pub` (0600). There is no trust-on-first-use over Wi-Fi: an unpaired
+  device rejects every `SUBSCRIBE`, and a receiver without `device_pub` refuses to run. The device
+  stores only its own private key, the computer's **public** key, and Wi-Fi credentials — no
+  computer private key or shared secret.
+- **SUBSCRIBE** (Mac → device): 230 bytes = header (12) ‖ client nonce (16) ‖ ephemeral P-256
+  `mac_eph_pub` (65) ‖ static `mac_pub` (65) ‖ ECDSA P-256 signature (72-byte field, over
+  `"FMICHELLO4"‖header‖nonce‖mac_eph_pub‖mac_pub`). The device verifies the signature, requires
+  the pinned computer key, checks the replay sequence, validates `mac_eph_pub`, and computes an
+  ECDH shared secret.
+- **Session key:** 32 bytes = HKDF-SHA256(ikm = ECDH(`mac_eph_priv`, `dev_eph_pub`), salt =
+  client nonce ‖ device nonce, info = `"flowmic v4 session"`). `mac_eph` is fresh per receiver
+  process, `dev_eph` is fresh per device boot, and `device_nonce` is fresh per boot — so captured
+  sessions stay secret after long-term keys are compromised (forward secrecy).
+- **ACK** (device → Mac): 262 bytes = header (12) ‖ client nonce (16) ‖ device nonce (16) ‖
+  `dev_eph_pub` (65) ‖ `dev_pub` (65) ‖ ECDSA P-256 signature (72, over
+  `"FMICACK4"‖header‖nonce‖dn‖mac_eph_pub‖dev_eph_pub‖dev_pub‖mac_pub`) ‖ AES-256-GCM tag (16,
+  empty plaintext, AAD = bytes 0..245). The Mac derives the same session key with `mac_eph_priv`,
+  verifies the GCM tag before using any field, verifies the signature, and requires `dev_pub` to
+  match the USB-pinned `device_pub` — a different device or relay is rejected.
 - **AUDIO** (device → Mac): 988 bytes = header (12) ‖ AES-256-GCM ciphertext (960 = 10 ms 48 kHz
-  mono) ‖ tag (16, AAD = header). IV = stream prefix (`AC` / `AU`) ‖ 2 zeros ‖ uint64 LE sequence.
-  The device only sends audio to the authenticated, pinned computer.
+  mono) ‖ tag (16, AAD = header). IV = stream prefix (`AU`) ‖ 2 zeros ‖ uint64 LE sequence. The
+  device only sends audio to the authenticated, pinned computer.
 - **ENTER** (device → Mac): 28 bytes = header (12, type 4) ‖ AES-256-GCM tag (16, empty plaintext,
   AAD = header). IV = `gcm_iv('A','E', seq)`. Sent when the right PLUS button is tapped while idle
   during an authenticated session. Pressing PLUS while a dictation session is still active queues
@@ -386,19 +411,25 @@ of the 32-byte PSK (`~/.config/flowmic/psk`, compiled into firmware from `wifi_s
   newer sequence, then synthesizes a Return key tap (keycode 36, no modifiers). Without a
   peer/session the device does not send it.
 - **CANCEL** (device → Mac): 28 bytes = header (12, type 5) ‖ AES-256-GCM tag (16, empty plaintext,
-  AAD = header). IV = `gcm_iv('A','C', seq)`. Sent when the right PLUS button is tapped while
-  recording (hold-to-talk, hands-free, or wake word). The device stops streaming immediately and
-  ignores a held talk button until release; the receiver verifies the tag and a strictly newer
-  sequence, cancels any queued Return, taps Escape (keycode 53) to cancel Wispr Flow's recording,
-  and releases Fn / hands-free.
+  AAD = header). IV = `gcm_iv('A','X', seq)` (distinct from ACK's `'A','C'` to avoid nonce reuse).
+  Sent when the right PLUS button is tapped while recording (hold-to-talk, hands-free, or wake
+  word). The device stops streaming immediately and ignores a held talk button until release; the
+  receiver verifies the tag and a strictly newer sequence, cancels any queued Return, taps Escape
+  (keycode 53) to cancel Wispr Flow's recording, and releases Fn / hands-free.
+- **Wi-Fi:** runtime provisioning over trusted USB; device NVS remembers up to 8 networks across
+  normal reflashes; only WPA2/WPA3 (8–63 char) accepted; driver enforces WPA2 threshold and enables
+  PMF capability. Wi-Fi on the LAN is treated as untrusted; the UDP protocol is end-to-end
+  encrypted.
 - The receiver accepts only exact packet sizes, verifies every tag/signature (ACK signature;
-  ACK/audio/ENTER/CANCEL GCM tags), and enforces strictly newer sequence numbers per stream (replays are
-  dropped and logged).
+  ACK/audio/ENTER/CANCEL GCM tags), and enforces strictly newer sequence numbers per stream
+  (replays are dropped and logged).
 
-**Re-pairing:** if you replace the Mac's `mac_key` or want to pair a different computer/device,
-erase the device NVS (`./scripts/flash-firmware.sh --erase` and reflash, or
-`esptool.py --chip esp32s3 -p PORT erase_region 0x9000 0x6000`) and delete
-`~/.config/flowmic/device_pub` (and optionally `mac_key`) on the Mac, then let them connect once.
+**Re-pairing:** plug the device in over USB and run `./scripts/pair-device.sh`. This replaces the
+computer pin on the device and rewrites `~/.config/flowmic/device_pub` on this Mac, then restarts
+the receiver. To pair a different Mac, run `./scripts/pair-device.sh` on that Mac (the device
+replaces its pinned computer key; the old Mac can no longer authenticate). To reset everything,
+`./scripts/flash-firmware.sh --erase` wipes device NVS (Wi-Fi, pairing, device identity,
+wake-word setting), re-provisions Wi-Fi, and requires pairing again.
 
 Bounds are enforced on the Mac, which never trusts the device:
 
@@ -412,7 +443,7 @@ Bounds are enforced on the Mac, which never trusts the device:
 The receiver only injects Fn (dictation for Wispr Flow), Return (authenticated ENTER packet
 from the right PLUS button), and Escape (authenticated CANCEL packet while recording), never
 arbitrary keystrokes. Other environment knobs: `FLOWMIC_HOST`
-(default `flowmic.local`), `FLOWMIC_SECRETS_DIR`, `FLOWMIC_PSK`, `FLOWMIC_PTT_KEY=none` (disable Fn;
+(default `flowmic.local`), `FLOWMIC_SECRETS_DIR`, `FLOWMIC_PTT_KEY=none` (disable Fn;
 Return stays enabled), `FLOWMIC_ENTER_DELAY` (seconds to wait after Fn release before Return;
 default 0.4). `FLOWMIC_HOST`, `FLOWMIC_PTT_KEY` and `FLOWMIC_ENTER_DELAY` are captured into the
 LaunchAgent plist by `mac/install-receiver.sh` when set in its environment, e.g.
@@ -421,14 +452,19 @@ than the Mac (mDNS does not cross subnets). Reinstalling without `FLOWMIC_HOST` 
 to `flowmic.local`. On a routed subnet UDP loss can be high; for reliable audio put the device on
 the same Wi-Fi as the Mac.
 
-Residual limits: the PSK is compiled into the firmware, and both the PSK and provisioned Wi-Fi
-passwords are stored in plaintext in device NVS, so anyone with physical access to the device can
-read them from flash; treat `~/.config/flowmic` as secret (it holds `mac_key` and `device_pub`, and
-temporarily holds pending Wi-Fi credentials until provisioning succeeds). Pairing is gated by the PSK: anyone who
-knows the PSK before the device is paired could pair first; erase NVS to reset pairing. The device
-is always the audio sender, so its nonce freshness is per boot; the receiver still rejects replays
-and invalid tags. A paired, connected device can request Return key taps (ENTER packets) at any
-time; they are authenticated and replay-protected but not rate-limited.
+Residual limits: physical USB access is trusted by design — it can re-pair the device (replacing
+the pinned computer key), reflash it, and read device flash. Device flash contains the device's own
+private key, the paired computer's **public** key, and provisioned Wi-Fi passwords (plaintext in
+NVS because the device must remember them); it contains no computer private key, audio, dictated
+text, or PSK. Anyone with the device can connect it to another Mac and pair it, which also stops
+your Mac from authenticating until you re-pair. Treat `~/.config/flowmic` as secret (it holds
+`mac_key`; `device_pub` is public, and the pending Wi-Fi queue is transient). An attacker with the
+device's flash contents could impersonate the device to your Mac (device private key) and read
+Wi-Fi credentials; rotate Wi-Fi if the device is lost. Without USB access, an on-path Wi-Fi
+attacker can only drop/duplicate/reorder UDP packets (DoS); handshake signatures + USB pins prevent
+MITM, and GCM + ECDH ephemeral keys prevent decryption. A paired, connected device can request
+Return key taps (ENTER packets) at any time; they are authenticated and replay-protected but not
+rate-limited.
 
 ## Uninstall
 
@@ -450,18 +486,19 @@ keychain.
 
 ```
 firmware/         ESP-IDF project; dependencies pinned in firmware/dependencies.lock
-  main/main.c                 buttons, wake session, protocol v3, UI, touch/PWR
+  main/main.c                 buttons, wake session, protocol v4, UI, touch/PWR
   main/identity.c, identity.h P-256 device/computer identity and pairing (NVS)
   main/wakeword.c, wakeword.h streaming log-mel + CNN detector
   main/wakeword_model.h       generated weights/constants (tools/wakeword/train.py)
 mac/driver/       builds and installs the Flow Mic virtual device (BlackHole, pinned)
 mac/receiver/     Swift receiver: UDP -> virtual device, left BOOT -> Fn, right PLUS -> Return
 mac/install-receiver.sh
-scripts/setup-wifi.sh        writes ~/.config/flowmic secrets (outside repo)
-scripts/flash-firmware.sh    one-command build + erase/flash
+scripts/setup-wifi.sh        queues Wi-Fi credentials in ~/.config/flowmic (outside repo)
+scripts/flash-firmware.sh    one-command build + erase/flash + Wi-Fi provisioning
+scripts/pair-device.sh       trusted USB pairing (computer pubkey to device, device pubkey to Mac)
 scripts/uninstall.sh
 tools/wakeword/   features.py, gen_data.py, train.py, infer_ref.py, test_host.c, README.md
-docs/             protocol-v3.md (wire protocol v3, including the ENTER packet)
+docs/             protocol-v4.md (wire protocol v4, including the ENTER/CANCEL packets)
 SECURITY.md       local/LAN exposure audit and notes
 REQUESTS.md       recent operator requests and status
 ```

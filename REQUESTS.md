@@ -13,23 +13,25 @@ names, and local machine paths are intentionally not recorded here.
 | 5 | Keep everything uploaded to GitHub | Done | `bauti-defi/flow-mic`, branch `main`; secrets never committed |
 | 6 | Keep a list of recent requests | Done | this file |
 | 6a | No open ports or avoidable local-machine security risks | Done | `SECURITY.md` |
-| 6b | Mutual handshake so each side only accepts the paired identity | Done | protocol v3 pinning in `firmware/main/identity.c`, `mac/receiver/main.swift`, `docs/protocol-v3.md` |
+| 6b | Mutual handshake so each side only accepts the paired identity | Done | protocol v4 USB-pinned P-256 identities + ephemeral ECDH in `firmware/main/identity.c`, `mac/receiver/main.swift`, `docs/protocol-v4.md` |
 | 7 | Straightforward uninstall script | Done | `scripts/uninstall.sh` |
 | 8 | Receiver limits: packet sizes, replay protection, hold/hands-free caps, rate limit | Done | `mac/receiver/main.swift` |
-| 9 | Protocol v2 encrypted/authenticated link | Done (superseded by v3) | `firmware/main/main.c`, `mac/receiver/main.swift` |
+| 9 | Protocol v2 encrypted/authenticated link | Done (superseded by v3/v4) | `firmware/main/main.c`, `mac/receiver/main.swift` |
 | 10 | Stable Accessibility/PostEvent permission across receiver rebuilds | Done | persistent local signing identity in `mac/install-receiver.sh`; fresh grant at the installed path, rebuilt binary keeps it |
 | 11 | Animated Yes Man-style face while idle, waveform while talking | Done | original procedural face in `firmware/main/main.c`; instant cut between face and waveform |
 | 12 | Remember multiple Wi-Fi networks on the device | Done | NVS namespace `wifi` (up to 8), local `wifi_networks` list, strongest-in-range reconnect, `scripts/setup-wifi.sh` |
 | 13 | Header icon showing the authenticated link to the computer | Done | `ui_link_icon` in `firmware/main/main.c` |
-| 14 | Rename the project to a clearer non-confusing name; keep local machine/device state minimal | In progress | Flow Mic / `flowmic` / `flow-mic` across firmware, receiver, driver, scripts, docs, LaunchAgent, mDNS, and config paths |
+| 14 | Rename the project to a clearer non-confusing name; keep local machine/device state minimal | Done | Flow Mic / `flowmic` / `flow-mic` across firmware, receiver, driver, scripts, docs, LaunchAgent, mDNS, and config paths; clean clone/install dogfood |
+| 15 | Standard network security (encrypted link, no MITM/sniffing) and device stores no sensitive Mac data | Done | protocol v4: USB-pinned identities (`scripts/pair-device.sh`), ephemeral P-256 ECDH + HKDF-SHA256, AES-256-GCM all packets, distinct IV prefixes (CANCEL `'A','X'`), WPA2+ threshold/PMF; device stores only its own key, computer public key, and Wi-Fi creds; no PSK |
 
 ## Notes
 
-- Firmware is built per user: Wi-Fi credentials and the 32-byte PSK are compiled from
-  `~/.config/flowmic/wifi_secrets.h` (mode 0600, outside the repo). Never share a built `.bin` or
-  the `~/.config/flowmic` directory.
-- Protocol v3: flash firmware and install the receiver together. First valid handshake auto-pairs;
-  erase device NVS and delete `~/.config/flowmic/device_pub` to re-pair.
+- Firmware contains no secrets; Wi-Fi credentials are runtime-provisioned over trusted USB into
+  device NVS (`scripts/setup-wifi.sh` → `scripts/flash-firmware.sh`). Keep `~/.config/flowmic`
+  private (it holds `mac_key`); never commit credentials.
+- Protocol v4: flash firmware and install the receiver together. Pair over trusted USB with
+  `scripts/pair-device.sh` (pins computer public key on device and device public key on Mac);
+  erase device NVS with `--erase` and re-pair to reset. No PSK or shared secret exists.
 - Wake word: small on-device CNN (model_v3, 8893 params, ~36 KB weights, ~93 KB PSRAM buffers).
   Shipped operating point is 0.50 / N=1 with the 1500 peak gate and 10 s boot guard. Held-out
   synthetic-TTS metrics at the earlier 0.97 point: recall 0.8137 (83/102), 29 false triggers over

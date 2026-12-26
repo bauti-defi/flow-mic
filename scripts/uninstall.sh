@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Removes everything Flow Mic installed on this Mac: the receiver login agent and
-# binary, the "Flow Mic" virtual driver, the Wi-Fi/PSK secrets file, and
+# binary, the "Flow Mic" virtual driver, local identity/config files, and
 # local build output. The firmware on the device is untouched.
 #
 #   ./scripts/uninstall.sh                 remove everything (asks for an admin password for the driver)
@@ -38,7 +38,7 @@ else
     echo "virtual audio driver not installed"
 fi
 
-# 3. Secrets (Wi-Fi credentials + PSK / PSK file)
+# 3. Local identity/config (identity keys, pinned device key, pending Wi-Fi queue)
 if [ "$keep_secrets" = 0 ]; then
     rm -rf "${FLOWMIC_SECRETS_DIR:-$HOME/.config/flowmic}"
     echo "removed secrets"

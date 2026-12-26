@@ -25,44 +25,26 @@ let flagCharging: UInt8 = 1 << 2
 let flagHandsFree: UInt8 = 1 << 3
 let headerSize = 12
 
-// Protocol v3 (must match firmware/main/main.c and docs/protocol-v3.md). Every accepted packet
+// Protocol v4 (must match firmware/main/main.c and docs/protocol-v4.md). Every accepted packet
 // is authenticated; anything with the wrong size, version, nonce, tag, signature, pin or
-// sequence is dropped.
-let protoVersion: UInt8 = 3
+// sequence is dropped. Mutual pinned P-256 identities authenticate ephemeral ECDH keys; the
+// device holds no computer secret and captured sessions are not decryptable from long-term keys.
+let protoVersion: UInt8 = 4
 let clientNonceSize = 16
 let deviceNonceSize = 16
 let macKeySize = 32
 let pubKeySize = 65
-let hmacSize = 32
 let sigFieldSize = 72
-let subscribePacketSize = 12 + clientNonceSize + pubKeySize + hmacSize + sigFieldSize  // 197
-let ackPacketSize = 12 + clientNonceSize + deviceNonceSize + pubKeySize + sigFieldSize + 16  // 197
-let ackAADSize = ackPacketSize - 16  // 181
+let subscribePacketSize = 12 + clientNonceSize + pubKeySize + pubKeySize + sigFieldSize  // 230
+let ackPacketSize = 12 + clientNonceSize + deviceNonceSize + pubKeySize + pubKeySize + sigFieldSize + 16  // 262
+let ackAADSize = ackPacketSize - 16  // 246
 let audioPlainSize = 960
 let audioPacketSize = 12 + audioPlainSize + 16
 let enterPacketSize = 12 + 16  // header || GCM tag over empty plaintext
 let cancelPacketSize = 12 + 16  // header || GCM tag over empty plaintext
-let sessionInfo = Data("flowmic v3 session".utf8)
+let sessionInfo = Data("flowmic v4 session".utf8)
 
 let secretsDir = ProcessInfo.processInfo.environment["FLOWMIC_SECRETS_DIR"] ?? (NSHomeDirectory() + "/.config/flowmic")
-
-/// The 32-byte pre-shared key: FLOWMIC_PSK=<64 hex> or $FLOWMIC_SECRETS_DIR/psk.
-func loadPSK() -> Data? {
-    var hex = ProcessInfo.processInfo.environment["FLOWMIC_PSK"]
-    if hex == nil {
-        hex = try? String(contentsOfFile: secretsDir + "/psk", encoding: .utf8)
-    }
-    guard let h = hex?.trimmingCharacters(in: .whitespacesAndNewlines), h.count == 64 else { return nil }
-    var out = Data(capacity: 32)
-    var i = h.startIndex
-    while i < h.endIndex {
-        let j = h.index(i, offsetBy: 2)
-        guard let b = UInt8(h[i..<j], radix: 16) else { return nil }
-        out.append(b)
-        i = j
-    }
-    return out
-}
 
 func fingerprint(_ pub: Data) -> String {
     SHA256.hash(data: pub).prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -219,7 +201,8 @@ func loadOrCreateMacKey() -> P256.Signing.PrivateKey? {
 }
 
 /// Loads the pinned device public key (`$FLOWMIC_SECRETS_DIR/device_pub`, 65 bytes). Absent means
-/// not pinned yet (first pairing). Malformed pin is fatal so we never silently re-pair.
+/// this computer has not run scripts/pair-device.sh yet; malformed pin is fatal so we never
+/// silently re-pair.
 func loadPinnedDevicePub() -> Data? {
     let path = secretsDir + "/device_pub"
     guard FileManager.default.fileExists(atPath: path) else { return nil }
@@ -544,11 +527,11 @@ final class Receiver: @unchecked Sendable {
     private let queue = DispatchQueue(label: "flowmic.net")
     private let jitter: JitterBuffer
     private let dictationKey: DictationKey
-    private let psk: Data
-    private let pskHMACKey: SymmetricKey
     private let clientNonce: Data
     private let macKey: P256.Signing.PrivateKey
     private let macPub: Data
+    private let macEphKey: P256.KeyAgreement.PrivateKey
+    private let macEphPub: Data
     private let macFingerprint: String
     private var pinnedDevicePub: Data?
     private var unknownDeviceLogged = false
@@ -588,15 +571,16 @@ final class Receiver: @unchecked Sendable {
     private var talkRejected = false
     private var startTimes: [Date] = []
 
-    init(jitter: JitterBuffer, psk: Data, clientNonce: Data,
+    init(jitter: JitterBuffer, clientNonce: Data,
          macKey: P256.Signing.PrivateKey, macPub: Data, pinnedDevicePub: Data?) {
         self.jitter = jitter
         self.dictationKey = DictationKey(queue: queue)
-        self.psk = psk
-        self.pskHMACKey = SymmetricKey(data: psk)
         self.clientNonce = clientNonce
         self.macKey = macKey
         self.macPub = macPub
+        let eph = P256.KeyAgreement.PrivateKey()
+        self.macEphKey = eph
+        self.macEphPub = eph.publicKey.x963Representation
         self.macFingerprint = fingerprint(macPub)
         self.pinnedDevicePub = pinnedDevicePub
     }
@@ -689,9 +673,15 @@ final class Receiver: @unchecked Sendable {
         return true
     }
 
-    private func sessionKey(forDeviceNonce dn: Data) -> SymmetricKey {
-        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: psk),
-                               salt: clientNonce + dn, info: sessionInfo, outputByteCount: 32)
+    private func sessionKey(forDeviceNonce dn: Data, devEphPub: Data) -> SymmetricKey? {
+        guard devEphPub.count == pubKeySize, devEphPub.first == 0x04,
+              let devEphKey = try? P256.KeyAgreement.PublicKey(x963Representation: devEphPub),
+              let shared = try? macEphKey.sharedSecretFromKeyAgreement(with: devEphKey) else {
+            return nil
+        }
+        let ikm = shared.withUnsafeBytes { Data($0) }
+        return HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: ikm),
+                                      salt: clientNonce + dn, info: sessionInfo, outputByteCount: 32)
     }
 
     private func noteHeard() {
@@ -722,16 +712,11 @@ final class Receiver: @unchecked Sendable {
         var header = Data("FMIC".utf8)
         header.append(contentsOf: [protoVersion, PacketType.subscribe.rawValue, 0, 0])
         withUnsafeBytes(of: seq.littleEndian) { header.append(contentsOf: $0) }
-        // hmac_psk = HMAC-SHA256(PSK, "ESPMSUB3" || header || client_nonce || mac_pub)
-        var authInput = Data("ESPMSUB3".utf8)
-        authInput.append(header)
-        authInput.append(clientNonce)
-        authInput.append(macPub)
-        let mac = Data(HMAC<SHA256>.authenticationCode(for: authInput, using: pskHMACKey))
-        // sig_mac over "ESPMHELLO3" || header || client_nonce || mac_pub
-        var transcript = Data("ESPMHELLO3".utf8)
+        // sig_mac over "FMICHELLO4" || header || client_nonce || mac_eph_pub || mac_pub.
+        var transcript = Data("FMICHELLO4".utf8)
         transcript.append(header)
         transcript.append(clientNonce)
+        transcript.append(macEphPub)
         transcript.append(macPub)
         let sig: P256.Signing.ECDSASignature
         do {
@@ -746,8 +731,8 @@ final class Receiver: @unchecked Sendable {
         }
         var packet = header
         packet.append(clientNonce)
+        packet.append(macEphPub)
         packet.append(macPub)
-        packet.append(mac)
         packet.append(sigField)
         guard packet.count == subscribePacketSize else {
             log("internal error: subscribe packet is \(packet.count) bytes, expected \(subscribePacketSize)")
@@ -796,10 +781,14 @@ final class Receiver: @unchecked Sendable {
                 return
             }
             let dn = Data(data[(base + 28)..<(base + 44)])
-            let devPub = Data(data[(base + 44)..<(base + 109)])
-            let sigField = Data(data[(base + 109)..<(base + 181)])
-            let tag = Data(data[(base + 181)..<(base + 197)])
-            let key = sessionKey(forDeviceNonce: dn)
+            let devEphPub = Data(data[(base + 44)..<(base + 109)])
+            let devPub = Data(data[(base + 109)..<(base + 174)])
+            let sigField = Data(data[(base + 174)..<(base + 246)])
+            let tag = Data(data[(base + 246)..<(base + 262)])
+            guard let key = sessionKey(forDeviceNonce: dn, devEphPub: devEphPub) else {
+                rejectedPackets += 1
+                return
+            }
             let aad = Data(data[base..<(base + ackAADSize)])
             guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "C"), seq)),
                   let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
@@ -813,36 +802,31 @@ final class Receiver: @unchecked Sendable {
                 rejectedPackets += 1
                 return
             }
-            var transcript = Data("ESPMACK3".utf8)
+            var transcript = Data("FMICACK4".utf8)
             transcript.append(header)
             transcript.append(echoedNonce)
             transcript.append(dn)
+            transcript.append(macEphPub)
+            transcript.append(devEphPub)
             transcript.append(devPub)
             transcript.append(macPub)
             guard devKey.isValidSignature(sig, for: transcript) else {
                 rejectedPackets += 1
                 return
             }
-            // Pinning: the first valid ACK pins the device; once pinned, only that key is accepted.
-            if let pinned = pinnedDevicePub {
-                guard constantTimeEqual(devPub, pinned) else {
-                    rejectedPackets += 1
-                    if !unknownDeviceLogged {
-                        log("rejected: unknown device \(fingerprint(devPub)) (pinned \(fingerprint(pinned)))")
-                        unknownDeviceLogged = true
-                    }
-                    return
+            // Pinning is established over trusted USB (scripts/pair-device.sh writes
+            // ~/.config/flowmic/device_pub); never TOFU over Wi-Fi.
+            guard let pinned = pinnedDevicePub else {
+                rejectedPackets += 1
+                return
+            }
+            guard constantTimeEqual(devPub, pinned) else {
+                rejectedPackets += 1
+                if !unknownDeviceLogged {
+                    log("rejected: unknown device \(fingerprint(devPub)) (pinned \(fingerprint(pinned)))")
+                    unknownDeviceLogged = true
                 }
-            } else {
-                let devFp = fingerprint(devPub)
-                guard writeSecretFile(secretsDir + "/device_pub", devPub) else {
-                    log("error: could not pin device \(devFp) to \(secretsDir)/device_pub")
-                    rejectedPackets += 1
-                    return
-                }
-                pinnedDevicePub = devPub
-                log("paired with device \(devFp)")
-                log("computer identity \(macFingerprint) paired with device \(devFp)")
+                return
             }
             // Duplicate ACK guard for the same device_nonce: strictly newer seq required.
             if dn == deviceNonce, let last = lastAckSeq, !seqNewer(seq, than: last) { return }
@@ -992,7 +976,7 @@ final class Receiver: @unchecked Sendable {
                 return
             }
             let tag = Data(data[(base + 12)..<(base + 28)])
-            guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "C"), seq)),
+            guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "X"), seq)),
                   let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
                   (try? AES.GCM.open(box, using: key, authenticating: header)) != nil else {
                 rejectedPackets += 1
@@ -1021,12 +1005,21 @@ final class Receiver: @unchecked Sendable {
 
 // MARK: - main
 
+/// Print the computer's P-256 identity public key as 130 hex chars (for scripts/pair-device.sh)
+/// after ensuring `$FLOWMIC_SECRETS_DIR/mac_key` exists.
+if CommandLine.arguments.contains("--print-mac-pub") {
+    guard let key = loadOrCreateMacKey() else { exit(1) }
+    let pub = key.publicKey.x963Representation
+    guard pub.count == pubKeySize, pub.first == 0x04 else {
+        log("fatal: computer identity public key is not a 65-byte uncompressed P-256 point")
+        exit(1)
+    }
+    print(pub.map { String(format: "%02x", $0) }.joined())
+    exit(0)
+}
+
 guard let feed = deviceID(forUID: feedDeviceUID) else {
     log("fatal: virtual device \(feedDeviceUID) not found; install mac/driver first")
-    exit(1)
-}
-guard let psk = loadPSK() else {
-    log("fatal: no pre-shared key; run scripts/setup-wifi.sh (expected \(secretsDir)/psk)")
     exit(1)
 }
 guard let macKey = loadOrCreateMacKey() else {
@@ -1038,16 +1031,15 @@ guard macPub.count == pubKeySize, macPub.first == 0x04 else {
     exit(1)
 }
 let macFingerprint = fingerprint(macPub)
-let pinnedDevicePub = loadPinnedDevicePub()
-if let pinned = pinnedDevicePub {
-    log("computer identity \(macFingerprint); pinned device \(fingerprint(pinned))")
-} else {
-    log("computer identity \(macFingerprint); no device pinned yet (first valid ACK pins the device)")
+guard let pinnedDevicePub = loadPinnedDevicePub() else {
+    log("fatal: no paired device; run ./scripts/pair-device.sh over USB (expected \(secretsDir)/device_pub)")
+    exit(1)
 }
+log("computer identity \(macFingerprint); pinned device \(fingerprint(pinnedDevicePub))")
 let clientNonce = Data((0..<clientNonceSize).map { _ in UInt8.random(in: 0...255) })
 let jitter = JitterBuffer()
 let outputUnit = startOutput(device: feed, jitter: jitter)
-let receiver = Receiver(jitter: jitter, psk: psk, clientNonce: clientNonce,
+let receiver = Receiver(jitter: jitter, clientNonce: clientNonce,
                         macKey: macKey, macPub: macPub, pinnedDevicePub: pinnedDevicePub)
 receiver.start()
 
@@ -1060,5 +1052,5 @@ for sig in [SIGINT, SIGTERM] {
     source.resume()
     signalSources.append(source)
 }
-log("flowmic receiver running; subscribing to \(deviceHost):\(devicePort) (protocol v3, mutually authenticated); dictation key \(receiver.dictationKeyEnabled ? "Fn" : "off")")
+log("flowmic receiver running; subscribing to \(deviceHost):\(devicePort) (protocol v4, mutual pinned ECDH + AES-256-GCM); dictation key \(receiver.dictationKeyEnabled ? "Fn" : "off")")
 dispatchMain()

@@ -11,25 +11,39 @@ Audit date: 2026-12-26. What the project exposes on the Mac and on the LAN, and 
 - **LaunchAgent:** `~/Library/LaunchAgents/com.flowmic.receiver.plist` runs
   `~/Library/Application Support/flowmic/flowmic-receiver` at login with `KeepAlive`. It is user-level
   (`gui/<uid>`), not a system LaunchDaemon. Uninstall with `scripts/uninstall.sh`.
-- **Mutual identity pinning (protocol v3):** the receiver generates a P-256 computer key in
-  `~/.config/flowmic/mac_key` (0600) and pins the first device it successfully authenticates in
-  `~/.config/flowmic/device_pub` (0600). After pinning it accepts ACKs only from that pinned device
-  key, and accepts audio/ENTER only with the session key installed by such an ACK: a different
-  device — even one holding the PSK — is rejected and cannot replace the session. Handshake
-  requires HMAC-SHA256 with the PSK plus an ECDSA P-256 signature from the computer; the ACK
-  requires a device ECDSA signature and AES-256-GCM authentication tag.
-- **Packet validation:** every accepted ACK/audio/ENTER packet must pass exact-size, version,
-  GCM tag, ECDSA signature (ACK), and pinned-key checks with the session key (HKDF-SHA256 of the
-  shared PSK and fresh per-boot nonces); ENTER also requires a strictly newer enter sequence
-  (reset on a new device nonce). Wrong size, version, tag, signature, unknown device key, or
-  replayed/out-of-order sequence numbers are dropped and logged (`rejected N
-  unauthenticated/invalid packet(s)`, replay-drop summaries, and `rejected: unknown device <fp>
-  (pinned <fp>)` in `~/Library/Logs/flowmic.log`). No packet payload is acted on before
+- **Pinned identities and pairing (protocol v4):** the receiver generates a P-256 computer key in
+  `~/.config/flowmic/mac_key` (0600); the private key never leaves the Mac. `scripts/pair-device.sh`
+  sends its public key to the device over trusted USB (`FLOWMIC_PAIR <hex(mac_pub)>`), and saves
+  the device's returned public key to `~/.config/flowmic/device_pub` (0600). Both pins therefore
+  come from physical USB; there is no trust-on-first-use over Wi-Fi and no shared secret. The
+  receiver refuses to run without `device_pub`, and rejects any ACK whose device public key differs.
+  The device pins the computer public key in NVS (`FLOWMIC_PAIR` replaces a previous computer) and
+  rejects any `SUBSCRIBE` from another key or from an unpaired device.
+- **No computer secrets on the device:** device NVS stores only its own private key, the computer's
+  **public** key, and Wi-Fi credentials required to remember networks. There is no PSK, password,
+  audio, or dictated text. Another Mac can plug the device in over USB and pair it without
+  extracting any data from this Mac (pairing replaces the device's computer pin; this Mac then
+  cannot authenticate until re-paired).
+- **Forward-secret session keys:** the receiver creates an ephemeral P-256 keypair per process and
+  the device creates one per boot; session key = HKDF-SHA256(ikm = ECDH(ephemerals),
+  salt = client_nonce ‖ device_nonce, info = `"flowmic v4 session"`). A passive Wi-Fi sniffer sees
+  only fixed-size headers, public keys, signatures, and ciphertext (no plaintext audio/commands).
+- **Packet validation:** every accepted SUBSCRIBE/ACK/audio/ENTER/CANCEL packet must pass
+  exact-size, version, signature, GCM tag, pinned-key, and strictly-newer sequence checks. The ACK
+  GCM tag is verified before fields are trusted; the AUDIO/ENTER/CANCEL tags use the session key
+  derived from verified ephemeral ECDH. The pairing transcript signatures (`FMICHELLO4` /
+  `FMICACK4`) bind both static identities, both ephemeral keys, and both nonces. Wrong size,
+  version, tag, signature, unknown key, or replayed/out-of-order sequence numbers are dropped and
+  logged (`rejected N unauthenticated/invalid packet(s)`, replay-drop summaries,
+  `rejected: unknown device <fp> (pinned <fp>)`). No packet payload is acted on before
   authentication.
+- **Crypto:** P-256 ECDSA (low-S DER, 72-byte field), P-256 ECDH, HKDF-SHA256, AES-256-GCM.
+  GCM IV prefixes are distinct per stream: ACK `'A','C'`, audio `'A','U'`, enter `'A','E'`, cancel
+  `'A','X'` (previous v3 reused the ACK prefix for CANCEL; fixed in v4).
 - **Permissions / code signing:** Receiver requests only Accessibility + PostEvent (to synthesize
-  Fn for Wispr Flow and Return for the PLUS/Enter button). macOS TCC pins these to the binary's
-  designated requirement (a cdhash for ad-hoc binaries). `mac/install-receiver.sh` signs every
-  receiver build with a persistent local self-signed identity in
+  Fn for Wispr Flow, Return for the PLUS/Enter button, and Escape for CANCEL). macOS TCC pins these
+  to the binary's designated requirement (a cdhash for ad-hoc binaries). `mac/install-receiver.sh`
+  signs every receiver build with a persistent local self-signed identity in
   `~/Library/Application Support/flowmic/signing/`: a dedicated keychain (`identity.keychain-db`,
   0600) with its password file (`keychain-password`, 0600), not added to the keychain search list
   and used without prompting the login keychain. The designated requirement is
@@ -41,44 +55,54 @@ Audit date: 2026-12-26. What the project exposes on the Mac and on the LAN, and 
   in System Settings. Only the local user account can replace the binary (it lives in
   `~/Library/Application Support/`), and anyone who can run as that user can also read the
   signing keychain and password.
-- **Secrets on disk:** `~/.config/flowmic/psk` (64 hex), `~/.config/flowmic/mac_key` (32-byte computer
-  identity key), `~/.config/flowmic/device_pub` (pinned device key), `~/.config/flowmic/wifi_secrets.h`
-  (PSK only), and a transient `~/.config/flowmic/wifi_networks` pending queue are mode `0600` inside a
-  `0700` directory. Only the PSK is compiled into firmware; Wi-Fi passwords are sent over USB serial
-  after flashing and stored in device NVS, and the local pending queue is deleted after successful
-  provisioning. Secrets are never logged and never committed to git (history audited).
-- **Logs:** `~/Library/Logs/flowmic.log` contains event logs only (no PSK, keys, or audio).
+- **Secrets on disk:** `~/.config/flowmic/mac_key` (32-byte computer private identity key),
+  `~/.config/flowmic/device_pub` (pinned public device key), and a transient
+  `~/.config/flowmic/wifi_networks` pending queue (deleted after successful USB provisioning) are
+  mode `0600` inside a `0700` directory. Wi-Fi passwords are sent over trusted USB serial and
+  stored in device NVS; none are compiled into firmware. No PSK exists. Secrets are never logged or
+  committed to git (history audited).
+- **Logs:** `~/Library/Logs/flowmic.log` contains event logs only (no keys, Wi-Fi credentials, or
+  audio).
 
 ## LAN / device (ESP32-S3)
 
 - **Device socket:** the firmware binds a single UDP socket on port **47800**, IPv4 any, and
   advertises `_flowmic._udp` via mDNS. There is no TCP listener, no AP mode, no cloud/internet
   connection; the device joins your Wi-Fi as a station only.
-- **Authentication (protocol v3):** the device ignores any packet that is not exactly 197 bytes,
-  `FMIC` v3 `SUBSCRIBE`; it verifies HMAC-SHA256(PSK) and an ECDSA P-256 signature from the
-  computer's `mac_pub` (on-curve), and requires the paired computer key when already paired
-  (other keys are dropped and logged once per burst). The first valid
-  authenticated HELLO auto-pairs the computer key into NVS (trust-on-first-use, no button press;
-  an attacker without the PSK cannot pass HMAC/signature). A repeated client nonce must use a
-  strictly newer sequence number. ACKs carry the device P-256 public key, an ECDSA signature,
-  and an AES-256-GCM tag; audio and ENTER are AES-256-GCM with per-boot session keys. The device
-  sends ACK/audio/ENTER only to the authenticated peer address; ENTER is sent only when the right
+- **Authentication (protocol v4):** the device ignores any packet that is not exactly 230 bytes,
+  `FMIC` v4 `SUBSCRIBE`; it verifies the computer ECDSA signature over
+  `"FMICHELLO4"‖header‖nonce‖mac_eph_pub‖mac_pub`, requires an existing USB-paired computer key
+  (constant-time compare; unpaired devices reject everything; no auto-pair over Wi-Fi), and
+  checks the replay sequence. It derives the session key by ECDH with its per-boot ephemeral key.
+  ACKs are 262 bytes and carry `dev_eph_pub`, `dev_pub`, an ECDSA signature over
+  `"FMICACK4"‖…`, and an AES-256-GCM tag over AAD bytes 0..245 (IV `'A','C'`). Audio, ENTER, and
+  CANCEL are AES-256-GCM with the per-session key and distinct IV prefixes. The device sends
+  ACK/audio/ENTER/CANCEL only to the authenticated peer address; ENTER is sent only when the right
   PLUS button is tapped with a live peer and session. Replayed/forged packets are dropped. Device
   private key lives in NVS and never leaves the device.
-- **Residual risk:** anyone with physical access to the device can read flash (Wi-Fi credentials,
-  PSK, and device private key) and the USB port allows reflashing; erasing NVS resets pairing.
-  Pairing is trust-on-first-use gated by the PSK: anyone who knows the PSK before the device is
-  paired could pair first. Use a dedicated/guest IoT Wi-Fi if that matters; rotate the PSK by
-  regenerating `~/.config/flowmic/psk`, updating `FLOWMIC_PSK` in `wifi_secrets.h`, and reflashing
-  the device (also erase NVS / delete `device_pub` to reset pinned identities).
+- **Wi-Fi:** credentials are runtime-provisioned over trusted USB (`FLOWMIC_WIFI`, hex-encoded, no
+  password compiled in), stored in NVS namespace `wifi` (up to 8 networks), and remembered across
+  normal reflashes. Only WPA2/WPA3 networks (8–63 char password) are accepted; driver sets
+  `WIFI_AUTH_WPA2_PSK` threshold and PMF capable. `--erase` wipes NVS (Wi-Fi, pairing, device
+  identity, wake setting). Wi-Fi traffic is still treated as untrusted: all UDP payloads are
+  end-to-end encrypted.
+- **Residual risk:** physical USB access is trusted by design — it can re-pair the device (replace
+  the pinned computer key), reflash it, and read device flash. Device flash contains the device's
+  own private key, the paired computer's **public** key, and provisioned Wi-Fi passwords (plaintext
+  in NVS because the device must remember them); it contains no computer private key, audio,
+  dictated text, or PSK. An attacker who extracts the device's flash could impersonate the device
+  to the paired Mac and read Wi-Fi credentials; rotate Wi-Fi if the device is lost. Without USB
+  access, an on-path Wi-Fi attacker can only drop/duplicate/reorder UDP packets (DoS); USB pins and
+  signatures prevent MITM, and ephemeral ECDH + GCM prevent decryption.
 - **Wake word:** classified on-device (small CNN, weights in flash, buffers in PSRAM); no audio
   leaves the device unless a push-to-talk, hands-free, or wake-word session is active. Wake-word
   detection runs only when enabled (toggle tap / short PWR press; persisted in NVS) while idle;
   a trigger starts a talk session only if an authenticated receiver session exists, so it cannot
   open the mic without a connected host.
 - **No inbound surface beyond port 47800:** unauthenticated packets are dropped; they can only
-  consume a tiny amount of CPU. mDNS advertises the hostname and service on the local subnet;
-  disable mDNS in `menuconfig` only if you use a static IP and change the receiver host.
+  consume a tiny amount of CPU (plus one P-256 ECDH on validly-signed but unpaired/unknown
+  packets only after signature verification succeeds — rejected before ECDH). mDNS advertises the
+  hostname and service on the local subnet.
 
 ## Quick audit commands
 
@@ -95,7 +119,8 @@ tail -20 ~/Library/Logs/flowmic.log
 - The receiver synthesizes Fn key events (needed for Wispr Flow hands-free) only while a
   GCM-authenticated talk session from the paired device is active. It also synthesizes a Return
   key tap (keycode 36, no modifiers) only for a GCM-authenticated ENTER packet from the paired
-  device with a strictly newer sequence; ENTER is not rate-limited beyond the button press on the
-  device. No other keys are injected.
+  device with a strictly newer sequence, and Escape (keycode 53) only for a GCM-authenticated
+  CANCEL packet while recording. ENTER is not rate-limited beyond the button press on the device.
+  No other keys are injected.
 - The wake-word detector runs entirely on the device; no audio leaves the device unless a talk
   session (button, hands-free, or wake word) is active.
