@@ -13,7 +13,9 @@ the same existing **Flow Mic** virtual input. It also works as a remote button f
   microphone over Wi-Fi, and the Mac sees the audio as a normal input device called **Flow Mic**.
 - With Wispr Flow running, holding talk also holds Wispr's push-to-talk key (Fn). Release to paste
   the text. Wake phrase **"hey rick"** (when enabled) opens hands-free dictation.
-- A short press submits or cancels (**PLUS** on Touch-LCD; **BOOT** tap on ePaper).
+- A short **BOOT** tap while recording submits (ends the stream so Wispr pastes); **PLUS** on
+  Touch-LCD or **PWR** on ePaper cancels. An idle **BOOT** tap sends Enter on ePaper; Touch-LCD
+  uses **PLUS** for Enter while idle.
 - It runs on the device's battery and needs no cable once flashed.
 
 ```mermaid
