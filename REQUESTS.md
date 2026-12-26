@@ -42,16 +42,16 @@ Status of the operator's requests, newest first. Updated as work lands (all code
   Accessibility re-grant needed.
 - License: GPL-3.0 added (matches BlackHole driver build).
 - Wake-word cadence note: on-device CNN inference takes ~32 ms; firmware scores every 50 ms
-   (I2S DMA 80 ms), uses threshold 0.97 / N=1, opens hands-free only with an authenticated session,
-   and auto-stops on silence/no-speech/peer loss/button/25 s. Shipped `wakeword_model.h`
-   (model_v3 weights, 8893 params) validated with the NumPy reference on the held-out synthetic-TTS
-   split at that exact operating point (stride 5 frames / 50 ms, 1 s cooldown): recall 0.8137
-   (83/102 pos clips), 29 false triggers over 928.3 s of negative streams (raw 10 / white15 8 /
-   pink12 11; 112.46 false triggers/hour), 11/72 hard-negative clips triggered. Synthetic TTS only;
-   real-voice accuracy and real-room false-trigger rate remain unverified. Threshold/N sweep on the
-   same held-out data: 0.990/N=1 0.7549 recall, 13 FT (50.4/h); 0.995/N=1 0.7255, 8 FT (31.0/h);
-   0.998/N=1 0.6569, 5 FT (19.4/h); 0.999/N=1 0.5098, 2 FT (7.8/h); 0.990/N=2 0.6275, 4 FT
-   (15.5/h); 0.991/N=2 0.6275, 2 FT (7.8/h); 0.997/N=2 0.4314, 1 FT (3.9/h); 0.998/N=2 0.3922,
+  (I2S DMA 80 ms), uses threshold 0.97 / N=1, opens hands-free only with an authenticated session,
+  and auto-stops on silence/no-speech/peer loss/button/25 s. Shipped `wakeword_model.h`
+  (model_v3 weights, 8893 params) validated with the NumPy reference on the held-out synthetic-TTS
+  split at that exact operating point (stride 5 frames / 50 ms, 1 s cooldown): recall 0.8137
+  (83/102 pos clips), 29 false triggers over 928.3 s of negative streams (raw 10 / white15 8 /
+  pink12 11; 112.46 false triggers/hour), 11/72 hard-negative clips triggered. Synthetic TTS only;
+  real-voice accuracy and real-room false-trigger rate remain unverified. Threshold/N sweep on the
+  same held-out data: 0.990/N=1 0.7549 recall, 13 FT (50.4/h); 0.995/N=1 0.7255, 8 FT (31.0/h);
+  0.998/N=1 0.6569, 5 FT (19.4/h); 0.999/N=1 0.5098, 2 FT (7.8/h); 0.990/N=2 0.6275, 4 FT
+  (15.5/h); 0.991/N=2 0.6275, 2 FT (7.8/h); 0.997/N=2 0.4314, 1 FT (3.9/h); 0.998/N=2 0.3922,
   0 FT. Shipped point remains 0.97/N=1; per operator request wake is enabled by default
   (`ESPMIC_WAKE_WORD_DEFAULT=y`), and the `wake_default_v3` NVS migration switches boards carrying
   the temporary persisted-OFF setting on once; later toggles persist. Keep the synthetic

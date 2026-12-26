@@ -1096,7 +1096,6 @@ static void power_off(void) {
 #define UI_Y_HDR     6
 #define UI_SCOPE_T   20
 #define UI_SCOPE_B   162
-#define UI_LABEL_Y   24
 #define UI_GRID_L    16
 #define UI_GRID_R    224
 #define UI_GRID_T    35
