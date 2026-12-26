@@ -368,11 +368,12 @@ when an authenticated receiver session exists (the session is re-checked before 
   touch path was hardened (see the toggle bullet); the new press-and-hold gesture and PWR
   short-press toggle still need deliberate live confirmation. User-reported random false triggers at
   0.50 (including a set-down on a table) motivated the activity gate (now 250 ms with RMS/crest
-  impulse rejection). On held-out
-  synthetic-TTS positives that gate preserves recall 102/102 at threshold 0.50, while continuous
-  negative speech/noise still scores high (~880 false triggers/hour before the gate), so the gate
-  targets short transients and real-room false-trigger rate remains lightly measured. Real-world
-  confirmation of the table set-down case is pending; tuning should use the serial
+  impulse rejection). The previous 150 ms peak-only gate preserved recall 102/102 on held-out
+  synthetic-TTS positives at threshold 0.50, while continuous negative speech/noise still scores
+  high (~880 false triggers/hour before the gate), so the gate targets short transients and
+  real-room false-trigger rate remains lightly measured. The new 250 ms/RMS/crest gate has not
+  been re-measured on that dataset; only a live `say "hey rick"` test after flashing opened
+  hands-free. Real-world confirmation of the tap/table case is pending; tuning should use the serial
   `wake word` / `wake candidate rejected` scores, peaks, and activity counts plus collected real
   positives/negatives. Toggle wake off in noisy rooms or retune first if it still misfires.
   A sweep on held-out data (`tools/wakeword/eval_ref.py`) gives safer points, e.g. threshold
