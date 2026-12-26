@@ -1100,9 +1100,12 @@ static void hex_encode(const uint8_t *in, size_t len, char *out) {
     out[len * 2] = '\0';
 }
 
+static void wake_setting_save(bool on);
+
 // Runtime provisioning over the trusted physical USB console:
 //   FLOWMIC_WIFI <hex(ssid)> <hex(password)>   store Wi-Fi credentials in NVS ("wifi")
 //   FLOWMIC_PAIR <hex(mac_pub)>                pin/replace the computer's P-256 public key
+//   FLOWMIC_WAKE <0|1>                         disable/enable the wake word (persisted in NVS)
 // The device stores no computer secret: only its own private key, the computer's public
 // key, and Wi-Fi credentials. Wi-Fi and pairing survive normal reflashes; `--erase` wipes them.
 static void wifi_provision_task(void *arg) {
@@ -1156,6 +1159,19 @@ static void wifi_provision_task(void *arg) {
             char dev_hex[MAC_PUB_LEN * 2 + 1];
             hex_encode(dev_pub, MAC_PUB_LEN, dev_hex);
             printf("FLOWMIC_PAIR_OK %s\n", dev_hex);
+            fflush(stdout);
+        } else if (strcmp(cmd, "FLOWMIC_WAKE") == 0) {
+            bool on;
+            if (!arg1 || arg2 || (strcmp(arg1, "0") != 0 && strcmp(arg1, "1") != 0)) {
+                printf("FLOWMIC_WAKE_ERR\n");
+                fflush(stdout);
+                continue;
+            }
+            on = strcmp(arg1, "1") == 0;
+            atomic_store(&s_wake_on, on);
+            wake_setting_save(on);
+            ESP_LOGI(TAG, "wake word: %s (serial)", on ? "enabled" : "disabled");
+            printf("FLOWMIC_WAKE_OK %s\n", on ? "on" : "off");
             fflush(stdout);
         }
     }
