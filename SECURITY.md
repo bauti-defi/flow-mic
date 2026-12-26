@@ -17,8 +17,9 @@ Audit date: 2026-12-26. What the project exposes on the Mac and on the LAN, and 
   the device's returned public key to `~/.config/flowmic/device_pub` (0600). Both pins therefore
   come from physical USB; there is no trust-on-first-use over Wi-Fi and no shared secret. The
   receiver refuses to run without `device_pub`, and rejects any ACK whose device public key differs.
-  The device pins the computer public key in NVS (`FLOWMIC_PAIR` replaces a previous computer) and
-  rejects any `SUBSCRIBE` from another key or from an unpaired device.
+  The device pins the computer public key in NVS (`FLOWMIC_PAIR` replaces a previous computer and
+  immediately clears any active audio session) and rejects any `SUBSCRIBE` from another key or
+  from an unpaired device.
 - **No computer secrets on the device:** device NVS stores only its own private key, the computer's
   **public** key, and Wi-Fi credentials required to remember networks. There is no PSK, password,
   audio, or dictated text. Another Mac can plug the device in over USB and pair it without

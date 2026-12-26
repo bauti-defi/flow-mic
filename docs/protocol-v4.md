@@ -11,7 +11,8 @@ device, and all audio/command packets are encrypted and authenticated end to end
 - **Device identity:** P-256 keypair generated on first boot in NVS namespace `"flowmic"`
   (`dev_priv`); public key `dev_pub` is 65 bytes uncompressed. Not a computer secret.
 - **Pairing (trusted physical USB):** `FLOWMIC_PAIR <hex(mac_pub)>` pins the computer public
-  key in NVS (`mac_pub`, `mac_paired=1`; replaces any previous computer). The device replies
+  key in NVS (`mac_pub`, `mac_paired=1`; replaces any previous computer) and immediately clears
+  any active audio session so the previous computer stops receiving audio. The device replies
   `FLOWMIC_PAIR_OK <hex(dev_pub)>`; `scripts/pair-device.sh` stores `dev_pub` in
   `~/.config/flowmic/device_pub` (mode 0600). Both pins are established out-of-band over USB:
   there is no trust-on-first-use over Wi-Fi and no shared secret. Unpaired devices reject

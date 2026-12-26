@@ -362,6 +362,19 @@ static bool peer_get(struct sockaddr_in *out, bool in_talk) {
     return ok;
 }
 
+// USB re-pairing replaces the trusted computer key. Drop any active session immediately so the
+// previous computer cannot keep receiving audio (peer_get() ignores timeout during a held talk).
+static void session_invalidate(void) {
+    xSemaphoreTake(s_peer_lock, portMAX_DELAY);
+    s_session_valid = false;
+    memset(s_session_key, 0, sizeof s_session_key);
+    s_peer_seen_us = 0;
+    memset(&s_peer, 0, sizeof s_peer);
+    atomic_fetch_add(&s_session_gen, 1);
+    xSemaphoreGive(s_peer_lock);
+    ESP_LOGI("flowmic", "active session cleared by re-pair");
+}
+
 static void hdr_fill(pkt_hdr_t *h, uint8_t type, uint8_t flags, uint32_t seq) {
     memcpy(h->magic, "FMIC", 4);
     h->version = PROTO_VERSION;
@@ -1004,6 +1017,7 @@ static void wifi_provision_task(void *arg) {
                 fflush(stdout);
                 continue;
             }
+            session_invalidate();
             char dev_hex[MAC_PUB_LEN * 2 + 1];
             hex_encode(dev_pub, MAC_PUB_LEN, dev_hex);
             printf("FLOWMIC_PAIR_OK %s\n", dev_hex);
