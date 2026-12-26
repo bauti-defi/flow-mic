@@ -673,33 +673,207 @@ static void gcm_iv(uint8_t iv[12], char stream0, char stream1, uint32_t seq) {
 
 // ---------------------------------------------------------------- network
 
+// Saved Wi-Fi networks live in their own NVS namespace ("wifi"), so normal
+// firmware reflashes keep them and pairing/identity NVS is never touched.
+#define WIFI_MAX_NETS 8
+typedef struct {
+    char ssid[33];
+    char pass[65];
+} wifi_net_t;
+typedef struct {
+    uint32_t version;
+    uint8_t count;
+    uint8_t reserved[3];
+    wifi_net_t nets[WIFI_MAX_NETS];
+} wifi_store_t;
+
+static wifi_store_t s_wifi_nets;
+static TaskHandle_t s_wifi_mgr;
+
+static bool wifi_store_upsert(const char *ssid, const char *pass) {
+    if (!ssid || !pass || !ssid[0] || strlen(ssid) > 32 || strlen(pass) > 64) return false;
+    for (unsigned i = 0; i < s_wifi_nets.count; i++) {
+        if (strcmp(s_wifi_nets.nets[i].ssid, ssid) == 0) {
+            if (strcmp(s_wifi_nets.nets[i].pass, pass) == 0) return false;
+            strlcpy(s_wifi_nets.nets[i].pass, pass, sizeof s_wifi_nets.nets[i].pass);
+            return true;
+        }
+    }
+    if (s_wifi_nets.count >= WIFI_MAX_NETS) {
+        memmove(&s_wifi_nets.nets[0], &s_wifi_nets.nets[1],
+                sizeof(wifi_net_t) * (WIFI_MAX_NETS - 1));
+        s_wifi_nets.count = WIFI_MAX_NETS - 1;
+    }
+    wifi_net_t *n = &s_wifi_nets.nets[s_wifi_nets.count++];
+    strlcpy(n->ssid, ssid, sizeof n->ssid);
+    strlcpy(n->pass, pass, sizeof n->pass);
+    return true;
+}
+
+static bool wifi_store_valid(void) {
+    if (s_wifi_nets.version != 1 || s_wifi_nets.count > WIFI_MAX_NETS) return false;
+    for (unsigned i = 0; i < s_wifi_nets.count; i++) {
+        if (!s_wifi_nets.nets[i].ssid[0] || s_wifi_nets.nets[i].ssid[32] || s_wifi_nets.nets[i].pass[64])
+            return false;
+    }
+    return true;
+}
+
+static void wifi_store_save(void) {
+    nvs_handle_t h;
+    if (nvs_open("wifi", NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "wifi: nvs open failed");
+        return;
+    }
+    esp_err_t err = nvs_set_blob(h, "nets", &s_wifi_nets, sizeof s_wifi_nets);
+    if (err == ESP_OK) err = nvs_commit(h);
+    if (err != ESP_OK) ESP_LOGW(TAG, "wifi: nvs save failed: %s", esp_err_to_name(err));
+    nvs_close(h);
+}
+
+static void wifi_store_load_seed(void) {
+    memset(&s_wifi_nets, 0, sizeof s_wifi_nets);
+    s_wifi_nets.version = 1;
+    bool changed = false;
+    nvs_handle_t h;
+    if (nvs_open("wifi", NVS_READONLY, &h) == ESP_OK) {
+        wifi_store_t tmp;
+        size_t sz = sizeof tmp;
+        if (nvs_get_blob(h, "nets", &tmp, &sz) == ESP_OK && sz == sizeof tmp) {
+            memcpy(&s_wifi_nets, &tmp, sizeof tmp);
+            if (!wifi_store_valid()) {
+                memset(&s_wifi_nets, 0, sizeof s_wifi_nets);
+                s_wifi_nets.version = 1;
+                changed = true;
+            }
+        } else {
+            changed = true;
+        }
+        nvs_close(h);
+    } else {
+        changed = true;
+    }
+    // Every compiled network is merged into the saved list, so changing
+    // setup-wifi.sh + reflashing adds a network instead of replacing old ones.
+#ifdef WIFI_SAVED_COUNT
+    for (int i = 0; i < WIFI_SAVED_COUNT; i++) {
+        if (wifi_store_upsert(WIFI_SAVED_NETS[i][0], WIFI_SAVED_NETS[i][1])) changed = true;
+    }
+#endif
+    if (wifi_store_upsert(WIFI_SSID, WIFI_PASS)) changed = true;
+    if (changed) wifi_store_save();
+    ESP_LOGI(TAG, "wifi: %u saved network(s)", (unsigned)s_wifi_nets.count);
+}
+
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
-    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
-    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         atomic_store(&s_wifi_up, false);
         ESP_LOGW(TAG, "wifi disconnected, reason %d", ((wifi_event_sta_disconnected_t *)data)->reason);
-        vTaskDelay(pdMS_TO_TICKS(500));
-        esp_wifi_connect();
+        if (s_wifi_mgr) xTaskNotifyGive(s_wifi_mgr);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ESP_LOGI(TAG, "got ip " IPSTR, IP2STR(&((ip_event_got_ip_t *)data)->ip_info.ip));
         atomic_store(&s_wifi_up, true);
+        if (s_wifi_mgr) xTaskNotifyGive(s_wifi_mgr);
+    }
+}
+
+static bool wifi_connect_best(void) {
+    if (s_wifi_nets.count == 0) return false;
+    static wifi_ap_record_t recs[24];
+    wifi_scan_config_t sc = {0};
+    sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    sc.scan_time.active.min = 30;
+    sc.scan_time.active.max = 120;
+    esp_err_t err = esp_wifi_scan_start(&sc, true);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi scan start failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    uint16_t total = 0;
+    esp_wifi_scan_get_ap_num(&total);
+    uint16_t n = total > 24 ? 24 : total;
+    if (n == 0) {
+        esp_wifi_clear_ap_list();
+        ESP_LOGI(TAG, "wifi: no access points found");
+        return false;
+    }
+    err = esp_wifi_scan_get_ap_records(&n, recs);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi scan results failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    int best_net = -1, best_rssi = -128;
+    for (uint16_t i = 0; i < n; i++) {
+        for (unsigned j = 0; j < s_wifi_nets.count; j++) {
+            if (recs[i].ssid[0] &&
+                strcmp((const char *)recs[i].ssid, s_wifi_nets.nets[j].ssid) == 0 &&
+                recs[i].rssi > best_rssi) {
+                best_net = (int)j;
+                best_rssi = recs[i].rssi;
+                break;
+            }
+        }
+    }
+    if (best_net < 0) {
+        ESP_LOGI(TAG, "wifi: none of %u saved networks in range", (unsigned)s_wifi_nets.count);
+        return false;
+    }
+    wifi_config_t cfg = {0};
+    strlcpy((char *)cfg.sta.ssid, s_wifi_nets.nets[best_net].ssid, sizeof cfg.sta.ssid);
+    strlcpy((char *)cfg.sta.password, s_wifi_nets.nets[best_net].pass, sizeof cfg.sta.password);
+    err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi set_config failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    ESP_LOGI(TAG, "wifi: connecting to \"%s\" (rssi %d)", s_wifi_nets.nets[best_net].ssid, best_rssi);
+    err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi connect failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+static void wifi_mgr_task(void *arg) {
+    (void)arg;
+    for (;;) {
+        if (atomic_load(&s_wifi_up)) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        if (!wifi_connect_best()) {
+            vTaskDelay(pdMS_TO_TICKS(3000));
+            continue;
+        }
+        for (int i = 0; i < 30 && !atomic_load(&s_wifi_up); i++) {
+            if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500)) > 0 && !atomic_load(&s_wifi_up)) break;
+        }
+        if (!atomic_load(&s_wifi_up)) {
+            esp_wifi_disconnect();
+            vTaskDelay(pdMS_TO_TICKS(300));
+        }
     }
 }
 
 static void wifi_init(void) {
+    wifi_store_load_seed();
     esp_netif_create_default_wifi_sta();
     const wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL));
     wifi_config_t cfg = {0};
-    strlcpy((char *)cfg.sta.ssid, WIFI_SSID, sizeof(cfg.sta.ssid));
-    strlcpy((char *)cfg.sta.password, WIFI_PASS, sizeof(cfg.sta.password));
+    if (s_wifi_nets.count) {
+        strlcpy((char *)cfg.sta.ssid, s_wifi_nets.nets[0].ssid, sizeof(cfg.sta.ssid));
+        strlcpy((char *)cfg.sta.password, s_wifi_nets.nets[0].pass, sizeof(cfg.sta.password));
+    }
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
+    xTaskCreate(wifi_mgr_task, "wifi_mgr", 6144, NULL, 4, &s_wifi_mgr);
 
     ESP_ERROR_CHECK(mdns_init());
     ESP_ERROR_CHECK(mdns_hostname_set(CONFIG_ESPMIC_MDNS_HOST));
@@ -1099,23 +1273,54 @@ static const char *ui_status(void) {
     return "SYSTEM NOMINAL";
 }
 
-static void ui_grid(void) {
-    ui_frame(UI_GRID_L, UI_GRID_T, UI_GRID_R, UI_GRID_B, 30);
-    static const uint8_t vx[] = {42, 68, 94, 120, 146, 172, 198};
-    for (unsigned i = 0; i < sizeof(vx); i++) {
-        ui_vline(vx[i], UI_GRID_T + 1, UI_GRID_B - 1, 20);
-        ui_vline(vx[i], WAVE_YC - 4, WAVE_YC + 4, 80);  // tick at the centreline
+// Header icon: tiny monitor + signal bars. Bright when Wi-Fi is up and an
+// authenticated Mac session is live; dim and slashed otherwise.
+static void ui_link_icon(void) {
+    struct sockaddr_in dummy;
+    const bool linked = atomic_load(&s_wifi_up) && peer_get(&dummy, false);
+    const uint8_t v = linked ? 205 : 55;
+    ui_frame(88, 5, 96, 10, v);
+    ui_vline(92, 11, 12, v);
+    ui_hline(12, 89, 95, v);
+    static const uint8_t bh[3] = {3, 5, 7};
+    for (int i = 0; i < 3; i++) {
+        const int x = 101 + i * 4;
+        for (int y = 13 - bh[i]; y <= 12; y++) {
+            ui_hline(y, x, x + 1, (uint8_t)(linked ? 220 : 55));
+        }
     }
-    static const uint8_t hy[] = {48, 62, 75, 115, 129, 142};
-    for (unsigned i = 0; i < sizeof(hy); i++) ui_hline(hy[i], UI_GRID_L + 1, UI_GRID_R - 1, 20);
-    ui_hline(WAVE_YC, UI_GRID_L + 1, UI_GRID_R - 1, 50);
-    for (int x = UI_GRID_L + 3; x < UI_GRID_R - 3; x += 10) ui_hline(WAVE_YC, x, x + 4, 95);
+    if (!linked) {
+        for (int k = 0; k < 25; k++) {
+            const int x = 87 + k;
+            const int y = 13 - (k * 9) / 24;
+            lum_max(x, y, 150);
+            lum_max(x, y + 1, 100);
+        }
+    }
 }
 
-static void ui_vu(int segs) {
+// alpha 0..255 crossfades the grid between the face view (0) and mic view (255).
+static void ui_grid(uint8_t alpha) {
+    if (!alpha) return;
+    const int a = alpha;
+    ui_frame(UI_GRID_L, UI_GRID_T, UI_GRID_R, UI_GRID_B, (30 * a) >> 8);
+    static const uint8_t vx[] = {42, 68, 94, 120, 146, 172, 198};
+    for (unsigned i = 0; i < sizeof(vx); i++) {
+        ui_vline(vx[i], UI_GRID_T + 1, UI_GRID_B - 1, (20 * a) >> 8);
+        ui_vline(vx[i], WAVE_YC - 4, WAVE_YC + 4, (80 * a) >> 8);  // tick at the centreline
+    }
+    static const uint8_t hy[] = {48, 62, 75, 115, 129, 142};
+    for (unsigned i = 0; i < sizeof(hy); i++) ui_hline(hy[i], UI_GRID_L + 1, UI_GRID_R - 1, (20 * a) >> 8);
+    ui_hline(WAVE_YC, UI_GRID_L + 1, UI_GRID_R - 1, (50 * a) >> 8);
+    for (int x = UI_GRID_L + 3; x < UI_GRID_R - 3; x += 10) ui_hline(WAVE_YC, x, x + 4, (95 * a) >> 8);
+}
+
+static void ui_vu(int segs, uint8_t alpha) {
+    if (!alpha) return;
+    const int a = alpha;
     for (int i = 0; i < 24; i++) {
         const int x = 13 + i * 9;
-        const uint8_t v = i < segs ? 210 : 36;
+        const uint8_t v = (uint8_t)(((i < segs ? 210 : 36) * a) >> 8);
         for (int yy = UI_VU_Y; yy < UI_VU_Y + UI_VU_H; yy++) {
             for (int xx = x; xx < x + 7; xx++) lum_max(xx, yy, v);
         }
@@ -1167,6 +1372,148 @@ static void ui_idle_wave(float *phase) {
         persist_max(xa, y + 1, 45);
         persist_max(xa - 1, y, 60);
         persist_max(xa + 1, y, 60);
+    }
+}
+
+// Original pixel-art Yes Man idle face, drawn at 1:1 below the header
+// (face plate spans x 19..221, y 35..193; clip protects header/footer).
+#define FACE_CX   120
+#define FACE_CY   114
+#define FACE_RX   101
+#define FACE_RY   79
+#define FACE_HGT  (FACE_RY * 2)
+#define FACE_CLIP_L 9
+#define FACE_CLIP_R 230
+#define FACE_CLIP_T 20
+#define FACE_CLIP_B 208
+
+static inline bool face_in_scope(int x, int y) {
+    return x >= FACE_CLIP_L && x <= FACE_CLIP_R && y >= FACE_CLIP_T && y <= FACE_CLIP_B;
+}
+
+static inline void face_plot(int x, int y, int v, int gain) {
+    if (!face_in_scope(x, y) || v <= 0) return;
+    int g = (v * gain) >> 8;
+    if (g > 255) g = 255;
+    lum_set(x, y, (uint8_t)g);
+}
+
+// Filled axis-aligned ellipse overwriting the grid.
+static void face_fill_ellipse(float cx, float cy, float rx, float ry, int v, int gain) {
+    const int x0 = (int)(cx - rx) - 1, x1 = (int)(cx + rx) + 1;
+    const int y0 = (int)(cy - ry) - 1, y1 = (int)(cy + ry) + 1;
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) {
+            const float dx = ((float)x - cx) / rx, dy = ((float)y - cy) / ry;
+            if (dx * dx + dy * dy <= 1.0f) face_plot(x, y, v, gain);
+        }
+    }
+}
+
+static void face_ring_ellipse(float cx, float cy, float rx, float ry, float thick, int v, int gain) {
+    const int x0 = (int)(cx - rx) - 2, x1 = (int)(cx + rx) + 2;
+    const int y0 = (int)(cy - ry) - 2, y1 = (int)(cy + ry) + 2;
+    const float tol = thick / ((rx + ry) * 0.5f);
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) {
+            const float dx = ((float)x - cx) / rx, dy = ((float)y - cy) / ry;
+            const float d = sqrtf(dx * dx + dy * dy);
+            if (d >= 1.0f - tol && d <= 1.0f + tol) face_plot(x, y, v, gain);
+        }
+    }
+}
+
+static void face_draw_frame(int yoff, int gain, bool blink, float look, float mouth) {
+    const float cx = (float)FACE_CX, cy = (float)FACE_CY + yoff;
+    // Monitor plate: superellipse, soft shading, bright rim.
+    for (int y = (int)cy - FACE_RY; y <= (int)cy + FACE_RY; y++) {
+        for (int x = (int)cx - FACE_RX; x <= (int)cx + FACE_RX; x++) {
+            const int dx = x - FACE_CX, dy = y - ((int)cy);
+            const int nx = (dx * dx * 256) / (FACE_RX * FACE_RX);
+            const int ny = (dy * dy * 256) / (FACE_RY * FACE_RY);
+            const int q = (nx * nx + ny * ny) >> 8;
+            if (q > 256) continue;
+            int shade = 120 + (q < 110 ? 18 : 0) - (dx * 27) / 100 - (dy * 37) / 100;
+            if (q > 220) shade = 185;
+            face_plot(x, y, shade, gain);
+        }
+    }
+    // Eyebrows: raised arcs over each eye.
+    for (int side = 0; side < 2; side++) {
+        const int bx = side ? 141 : 99;
+        for (int x = bx - 18; x <= bx + 18; x++) {
+            const float t = (float)(x - (bx - 18)) / 36.0f;
+            const int y = (int)cy - 53 - (int)(9.5f * sinf(3.14159265f * t));
+            for (int d = 0; d < 4; d++) face_plot(x, y + d, 5, gain);
+        }
+    }
+    // Eyes: tall ovals with bright sclera and drifting pupils.
+    for (int side = 0; side < 2; side++) {
+        const float ex = (float)(side ? 141 : 99), ey = cy - 19.0f;
+        if (blink) {
+            face_fill_ellipse(ex, ey, 17.5f, 26.0f, 128, gain);
+            for (int x = (int)ex - 15; x <= (int)ex + 15; x++) {
+                const float t = ((float)x - ex) / 15.0f;
+                const int y = (int)(ey + 5.0f + 6.5f * (1.0f - t * t));
+                for (int d = 0; d < 4; d++) face_plot(x, y + d, 8, gain);
+            }
+            continue;
+        }
+        face_fill_ellipse(ex, ey, 15.0f, 24.0f, 175, gain);
+        face_ring_ellipse(ex, ey, 15.0f, 24.0f, 3.0f, 8, gain);
+        for (int x = (int)ex - 12; x <= (int)ex + 12; x++) {
+            const float t = ((float)x - ex) / 15.0f;
+            const int y = (int)(ey - 20.0f + 4.0f * (1.0f - t * t));
+            for (int d = 0; d < 3; d++) face_plot(x, y + d, 140, gain);
+        }
+        const float px = ex + look, py = ey + 3.0f;
+        face_fill_ellipse(px, py, 6.3f, 11.0f, 4, gain);
+        face_fill_ellipse(px - 2.2f, py - 3.4f, 2.0f, 2.8f, 210, gain);
+    }
+    // Smile creases at the mouth corners.
+    for (int side = -1; side <= 1; side += 2) {
+        for (int i = 0; i < 16; i++) {
+            const float t = (float)i / 15.0f;
+            const int x = (int)((float)FACE_CX + (float)side * (72.0f + 9.0f * t));
+            const int y = (int)(cy + 18.0f + 15.0f * t * t);
+            face_plot(x, y, 12, gain);
+            face_plot(x, y + 1, 12, gain);
+        }
+    }
+    // Open smile: dark bowl, bright teeth band, small tongue.
+    for (int y = (int)cy + 13; y <= (int)cy + 74; y++) {
+        const float tt = (float)(y - (int)cy - 23) / 47.0f;
+        const float below = tt > 0.0f ? tt : 0.0f;
+        const float bw = 41.5f * (1.0f - 0.55f * below * below);
+        for (int x = FACE_CX - 44; x <= FACE_CX + 44; x++) {
+            const float t = (float)(x - FACE_CX) / 41.5f;
+            const float top = 23.5f - 8.3f * t * t + mouth;
+            if ((float)(y - (int)cy) >= top && (float)(y - (int)cy) <= 69.0f &&
+                (float)(x - FACE_CX) >= -bw && (float)(x - FACE_CX) <= bw)
+                face_plot(x, y, 4, gain);
+        }
+    }
+    for (int x = FACE_CX - 33; x <= FACE_CX + 33; x++) {
+        const float t = (float)(x - FACE_CX) / 39.0f;
+        const int top = (int)cy + (int)(23.5f - 8.3f * t * t + mouth);
+        for (int y = top + 1; y <= top + 12; y++) face_plot(x, y, 225, gain);
+    }
+    for (int x = FACE_CX - 45; x <= FACE_CX + 45; x++) {
+        const float t = (float)(x - FACE_CX) / 44.0f;
+        const int y = (int)cy + (int)(23.5f - 8.3f * t * t + mouth);
+        for (int d = 0; d < 3; d++) face_plot(x, y + d, 6, gain);
+    }
+    face_fill_ellipse((float)FACE_CX, cy + 61.0f, 12.5f, 6.8f, 205, gain);
+    for (int x = FACE_CX - 14; x <= FACE_CX + 14; x++) {
+        const float t = (float)(x - FACE_CX) / 14.0f;
+        const int y = (int)(cy + 57.0f - 3.5f * (1.0f - t * t));
+        face_plot(x, y, 35, gain);
+        face_plot(x, y + 1, 35, gain);
+    }
+    for (int x = FACE_CX - 41; x <= FACE_CX + 41; x++) {
+        const float t = (float)(x - FACE_CX) / 41.0f;
+        const int y = (int)cy + (int)(69.0f - 8.3f * t * t);
+        for (int d = 0; d < 2; d++) face_plot(x, y + d, 8, gain);
     }
 }
 
@@ -1229,9 +1576,23 @@ static bool wake_setting_load(void) {
     const uint8_t def = CONFIG_ESPMIC_WAKE_WORD_DEFAULT ? 1 : 0;
     uint8_t v = def;
     nvs_handle_t h;
-    if (nvs_open("espmic", NVS_READONLY, &h) == ESP_OK) {
-        uint8_t stored = 0;
-        if (nvs_get_u8(h, "wake_on", &stored) == ESP_OK) v = stored;
+    if (nvs_open("espmic", NVS_READWRITE, &h) == ESP_OK) {
+        uint8_t stored = 0, migrated = 0;
+        const bool have_stored = nvs_get_u8(h, "wake_on", &stored) == ESP_OK;
+        if (nvs_get_u8(h, "wake_default_v3", &migrated) != ESP_OK) {
+            // One-time migration: enable wake word on boards carrying the
+            // temporary persisted-OFF default; later toggles still persist.
+            if (def) {
+                v = 1;
+                nvs_set_u8(h, "wake_on", 1);
+            } else if (have_stored) {
+                v = stored;
+            }
+            nvs_set_u8(h, "wake_default_v3", 1);
+            nvs_commit(h);
+        } else if (have_stored) {
+            v = stored;
+        }
         nvs_close(h);
     }
     return v != 0;
@@ -1285,6 +1646,7 @@ static void ui_task(void *arg) {
     uint8_t touch_down_count = 0;
     int64_t pwr_started = 0, pwr_down_since = 0;
     float env = 300.0f, idle_phase = 0.0f;
+    float face_mix = 0.0f;
     uint32_t frame = 0;
     int64_t fps_t0 = esp_timer_get_time();
     uint32_t fps_frames = 0;
@@ -1344,13 +1706,29 @@ static void ui_task(void *arg) {
         if (segs < 0) segs = 0;
         if (segs > 24) segs = 24;
 
+        // The scope interior shows the animated trace while the mic is live,
+        // and the Yes Man idle face when resting.
+        const bool talking = atomic_load(&s_talking);
+        const bool ptt = atomic_load(&s_ptt);
+        const bool mic_active = talking || ptt;
+        const bool show_face = !mic_active;
+
         // Phosphor persistence: decay the trail, then stamp the new trace.
         for (int i = 0; i < LCD_W * LCD_H; i++) s_persist[i] = (uint8_t)((s_persist[i] * 178) >> 8);
-        if (peak >= 120) ui_wave(s_scope, SCOPE_SAMPLES, peak, &env);
-        else ui_idle_wave(&idle_phase);
+        if (mic_active) {
+            if (peak >= 120) ui_wave(s_scope, SCOPE_SAMPLES, peak, &env);
+            else ui_idle_wave(&idle_phase);
+        }
+        if (show_face) {
+            face_mix += 26.0f;
+            if (face_mix > 255.0f) face_mix = 255.0f;
+        } else {
+            face_mix -= 42.0f;
+            if (face_mix < 0.0f) face_mix = 0.0f;
+        }
+        const uint8_t ui_alpha = (uint8_t)(255 - (int)face_mix);
 
         // Static HUD layer.
-        const bool talking = atomic_load(&s_talking);
         const uint32_t fno = frame++;
         const bool flash = ((fno / 14) & 1) == 0;  // ~0.5 s blink at ~19 fps
         memset(s_lum, 0, LCD_W * LCD_H);
@@ -1372,26 +1750,67 @@ static void ui_task(void *arg) {
             }
         } else {
             ui_text(8, UI_Y_HDR, "SIGNAL INPUT", 200);
+            ui_link_icon();
             ui_text_right(232, UI_Y_HDR, ui_status(), 160);
             ui_hline(UI_Y_SEP1, 8, 232, 60);
-            ui_frame(8, UI_SCOPE_T, 231, UI_SCOPE_B, 44);
+            if (ui_alpha) {
+                ui_frame(8, UI_SCOPE_T, 231, UI_SCOPE_B, (uint8_t)((44 * (int)ui_alpha) >> 8));
+            }
         }
-        ui_text(12, UI_LABEL_Y, "ACOUSTIC MONITOR", 120);
-        ui_text_right(228, UI_LABEL_Y, "GAIN 30DB", 120);
-        ui_grid();
-        ui_vu(segs);
-
-        char v1[24], v2[24], v3[24], batt[24];
-        if (freq > 0) snprintf(v1, sizeof v1, "%d HZ", freq);
-        else snprintf(v1, sizeof v1, "--- HZ");
-        snprintf(v2, sizeof v2, "%.2f", amp);
-        snprintf(v3, sizeof v3, "%.1f DB", db);
-        ui_text(12, UI_RD_LABEL_Y, "FREQUENCY", 110);
-        ui_text(92, UI_RD_LABEL_Y, "AMPLITUDE", 110);
-        ui_text(172, UI_RD_LABEL_Y, "LEVEL", 110);
-        ui_text(12, UI_RD_VALUE_Y, v1, 215);
-        ui_text(92, UI_RD_VALUE_Y, v2, 215);
-        ui_text(172, UI_RD_VALUE_Y, v3, 215);
+        ui_grid(ui_alpha);
+        if (face_mix > 0.0f) {
+            // Game-like idle motion: self-illum waver, blink every ~6 s, slow
+            // pupil glance, subtle smile breathing, and an occasional CRT
+            // vertical-roll glitch burst (~0.4 s every ~12 s).
+            const uint32_t gcyc = fno % 240u;
+            const bool glitch = (gcyc >= 225u && gcyc <= 232u);
+            int yoff = 0;
+            if (glitch) {
+                static const int8_t roll[8] = {-14, -38, -66, -96, -118, -68, -22, 5};
+                yoff = roll[gcyc - 225u];
+            }
+            const float waver = 0.86f + 0.09f * sinf((float)fno * 0.17f);
+            int gain = (int)(face_mix * waver);
+            if (gain < 0) gain = 0;
+            if (gain > 255) gain = 255;
+            const bool blink = (fno % 113u) >= 106u && (fno % 113u) <= 108u;
+            const float look = 4.5f * sinf((float)fno * 0.045f);
+            const float mouth = 2.0f * sinf((float)fno * 0.065f);
+            const int passes = glitch ? 2 : 1;
+            for (int pass = 0; pass < passes; pass++) {
+                face_draw_frame(yoff + pass * FACE_HGT, gain, blink, look, mouth);
+            }
+            if (glitch) {
+                static uint8_t rowbuf[FACE_CLIP_R - FACE_CLIP_L + 1];
+                for (int k = 0; k < 3; k++) {
+                    const int y = FACE_CLIP_T + 4 +
+                                  (int)((fno * 7u + (uint32_t)k * 29u) % (uint32_t)(FACE_CLIP_B - FACE_CLIP_T - 7));
+                    const int jx = ((int)(fno + (uint32_t)k * 3u) % 5) + 5;
+                    for (int x = FACE_CLIP_L; x <= FACE_CLIP_R; x++) rowbuf[x - FACE_CLIP_L] = s_lum[y * LCD_W + x];
+                    for (int x = FACE_CLIP_L; x <= FACE_CLIP_R; x++) {
+                        const int sx = x - jx;
+                        s_lum[y * LCD_W + x] = (sx >= FACE_CLIP_L && sx <= FACE_CLIP_R) ? rowbuf[sx - FACE_CLIP_L] : 0;
+                    }
+                }
+            }
+        }
+        char batt[24];
+        ui_vu(segs, ui_alpha);
+        if (ui_alpha) {
+            const int la = (110 * (int)ui_alpha) >> 8;
+            const int va = (215 * (int)ui_alpha) >> 8;
+            char v1[24], v2[24], v3[24];
+            if (freq > 0) snprintf(v1, sizeof v1, "%d HZ", freq);
+            else snprintf(v1, sizeof v1, "--- HZ");
+            snprintf(v2, sizeof v2, "%.2f", amp);
+            snprintf(v3, sizeof v3, "%.1f DB", db);
+            ui_text(12, UI_RD_LABEL_Y, "FREQUENCY", (uint8_t)la);
+            ui_text(92, UI_RD_LABEL_Y, "AMPLITUDE", (uint8_t)la);
+            ui_text(172, UI_RD_LABEL_Y, "LEVEL", (uint8_t)la);
+            ui_text(12, UI_RD_VALUE_Y, v1, (uint8_t)va);
+            ui_text(92, UI_RD_VALUE_Y, v2, (uint8_t)va);
+            ui_text(172, UI_RD_VALUE_Y, v3, (uint8_t)va);
+        }
         ui_hline(UI_Y_SEP2, 8, 232, 45);
 
         if (talking) {

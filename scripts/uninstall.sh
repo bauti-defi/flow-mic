@@ -24,6 +24,7 @@ launchctl bootout "$domain/$label" 2>/dev/null || true
 rm -f "$HOME/Library/LaunchAgents/$label.plist"
 rm -f "$HOME/Library/Logs/espmic.log"
 rm -f "$HOME/Library/Application Support/espmic/espmic"
+rm -rf "$HOME/Library/Application Support/espmic/signing"
 rmdir "$HOME/Library/Application Support/espmic" 2>/dev/null || true
 echo "removed receiver ($label)"
 

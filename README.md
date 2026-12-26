@@ -91,12 +91,21 @@ To restore the original firmware later:
 ./scripts/setup-wifi.sh
 ```
 
-This writes `~/.config/espmic/wifi_secrets.h` and `~/.config/espmic/psk` (both mode 0600, dir 0700),
-outside the repo. `psk` is a random 32-byte pre-shared key (64 hex chars) shared by the firmware and
-the receiver for encrypting the link; re-running the script keeps an existing `psk`. The firmware
-build reads the files from there, or from `$ESPMIC_SECRETS_DIR`. Never put credentials in the repo.
-For unattended setup, pass `ESPMIC_WIFI_SSID` and `ESPMIC_WIFI_PASS` in the environment instead of
-typing them.
+This writes `~/.config/espmic/wifi_secrets.h`, `~/.config/espmic/wifi_networks`, and
+`~/.config/espmic/psk` (all mode 0600, dir 0700), outside the repo. `psk` is a random 32-byte
+pre-shared key (64 hex chars) shared by the firmware and the receiver for encrypting the link;
+re-running the script keeps an existing `psk`. The firmware build reads the files from there, or
+from `$ESPMIC_SECRETS_DIR`. Never put credentials in the repo. For unattended setup, pass
+`ESPMIC_WIFI_SSID` and `ESPMIC_WIFI_PASS` in the environment instead of typing them.
+
+The device remembers up to 8 Wi-Fi networks in its own NVS namespace (`wifi`) and, on boot or
+disconnect, scans and joins the strongest saved network in range. Each `setup-wifi.sh` run adds or
+updates a network in the local `wifi_networks` list and compiles all saved networks into
+`wifi_secrets.h`; the firmware merges those into NVS without deleting older entries. Normal
+firmware reflashes preserve NVS and all remembered networks; even `--erase` wipes NVS, the
+compiled list restores the saved networks on next boot. To add a new network, run
+`./scripts/setup-wifi.sh` once with its credentials and reflash; you do not need to re-enter old
+ones when switching back.
 
 ### 4. Build and flash the firmware
 
@@ -157,8 +166,13 @@ On first run, macOS asks for two permissions:
   Cmd-Shift-G and enter `~/Library/Application Support/espmic/espmic`. After granting, restart it
   with `launchctl kickstart -k gui/$(id -u)/com.espmic.receiver`.
 
-Rebuilding the receiver changes its code signature, so macOS may ask for Accessibility again
-(see Troubleshooting).
+The installer signs the receiver with a persistent local self-signed identity in
+`~/Library/Application Support/espmic/signing/` (a dedicated keychain outside the login keychain,
+so there are no keychain prompts). macOS pins Accessibility/PostEvent to that identity's
+designated requirement, so after the first grant, rebuilding the receiver preserves it. An
+existing install that was previously ad-hoc signed needs one final remove/re-add when it first
+switches to the stable identity (see Troubleshooting); deleting the `signing` directory creates a
+new identity and requires granting again.
 
 ### 7. Wispr Flow
 
@@ -182,7 +196,15 @@ To use the device as a plain microphone without Wispr, run the receiver with
 | Press **middle PWR** | Power on |
 
 The screen is a green phosphor CRT scope: live waveform with fading trails, grid and centreline,
-segmented VU meter, frequency / amplitude / dB readouts and battery.
+segmented VU meter, frequency / amplitude / dB readouts and battery. While the mic rests, the
+screen below the header shows a large original animated Yes Man face (self-illumination waver,
+blinking, drifting pupils, subtle smile motion and occasional CRT vertical-roll/tear glitches)
+that fills the space where the scope frame, grid, VU meter and readouts normally sit. Pressing talk
+or triggering wake crossfades the face out into the scope grid/waveform and fades the VU meter and
+frequency / amplitude / dB readouts back in (~0.4 s), and back the other way when recording stops.
+The header carries a small monitor + signal-bars icon next to the status text: bright when Wi-Fi
+is up and an authenticated receiver session is live, dim with a slash when disconnected. The outer
+status chrome and footer remain.
 
 Microphone-open state is unmistakable while staying in green: while streaming (the button is held
 or hands-free is active) a tall pulsing inverse-video `REC` / `MIC OPEN` banner replaces the header,
@@ -190,7 +212,8 @@ a thick pulsing border wraps both the screen and the scope, and a solid inverse 
 `MIC OPEN` with the current mode (`PUSH-TO-TALK` or `HANDS-FREE`). Idle, it shows `SIGNAL INPUT`
 and a dim `STANDBY` footer, plus the link state:
 `SYSTEM NOMINAL` (ready), `AWAITING HOST` (receiver not running or unreachable), `NO CARRIER`
-(button held without a Mac), or `LINK DOWN`. With no audio it shows a faint idle sine and `--- HZ`.
+(button held without a Mac), or `LINK DOWN`. With the mic open but no audio it shows a faint idle
+sine and `--- HZ`.
 
 ## Wake word: "hey rick"
 
@@ -203,7 +226,9 @@ when an authenticated receiver session exists (the session is re-checked before 
 
 - **Toggle on/off:** tap the screen or short-press middle PWR while idle. The footer badge shows
   `HEY RICK ON` (inverse) or `HEY RICK OFF`; the choice persists in NVS. Default is ON
-  (`ESPMIC_WAKE_WORD_DEFAULT` in `menuconfig`); erasing NVS resets it.
+  (`ESPMIC_WAKE_WORD_DEFAULT` in `menuconfig`); erasing NVS resets it to on. Boards that saved the
+  temporary OFF default are switched on once by the `wake_default_v3` NVS migration; later toggles
+  persist normally.
 - **How it behaves:** while idle the device scores every 50 ms (one CNN inference takes ~32 ms on
   this board; the I2S DMA holds 80 ms so capture survives the stall). A score at or above
   `WW_THRESHOLD` (0.97; `WW_TRIGGER_COUNT` = 1 in `firmware/main/wakeword_model.h`) starts a
@@ -211,12 +236,18 @@ when an authenticated receiver session exists (the session is re-checked before 
   or 25 s max, followed by a 1 s cooldown. Button push-to-talk still works normally at any time.
   The screen toggle needs a real touch (two consecutive finger-down polls; first 1.2 s after boot
   ignored); a short middle-PWR press toggles immediately.
-- **Limitations (experimental):** the shipped model is trained from synthetic macOS TTS voices
-  plus augmentation. The best held-out synthetic-TTS calibration was recall ~0.45 at 0 false
-  triggers/hour (threshold 0.99, 2 consecutive 100 ms windows); the shipped constants (0.97, one
-  50 ms sample) were tuned on-device and live hands-free triggers have been observed, but real
-  voice/accents, real-room false-trigger rate, and the touch/PWR toggle paths still need
-  end-to-end validation. Keep it off in noisy rooms. It detects the phrase "hey rick" only.
+- **Limitations (experimental):** the model is trained from synthetic macOS TTS voices plus
+  augmentation. On the held-out synthetic-TTS validation at the shipped constants (threshold 0.97,
+  one 50 ms sample), `eval_ref.py` measures recall 0.8137 (83/102), 29 false triggers over 928.3 s
+  of negative streams (~112 false triggers/hour), and 11/72 hard-negative clips triggered.
+  Synthetic TTS only: real-voice/accents and real-room false-trigger rates are unmeasured, and the
+  touch/PWR toggle paths still need end-to-end validation. At ~112 false triggers/hour on
+  synthetic negatives, wake is on by default per operator preference but is not reliable enough
+  for always-on use; toggle it off in noisy rooms or re-tune first. A sweep on the same held-out
+  data (`tools/wakeword/eval_ref.py`)
+  gives safer points, e.g. threshold 0.991 / N=2: recall 0.6275, 2 false triggers (~7.8/hour);
+  threshold 0.999 / N=1: recall 0.5098, 2 false triggers (~7.8/hour); no new operating point is
+  flashed yet. It detects the phrase "hey rick" only.
 - **Retrain:** `tools/wakeword/` contains the synthetic TTS data generator,
   training/calibration script and a host parity test; running `train.py` regenerates
   `firmware/main/wakeword_model.h` (needs macOS `say` and Python with `numpy`/`torch`). See
@@ -264,16 +295,19 @@ The firmware defaults to the Waveshare ESP32-S3-Touch-LCD-1.54 pinout. To port i
 
 - **Status says `AWAITING HOST`.** Check that the receiver is running (`tail -f ~/Library/Logs/espmic.log`)
   and that `ping espmic.local` works. Guest networks often isolate clients from each other.
-- **Wispr doesn't react to BOOT, or PLUS doesn't press Enter (audio still streams).** macOS ties
-  Accessibility/PostEvent permission to the exact binary hash of the receiver, so it breaks
-  silently after a receiver rebuild (the log may say `Accessibility permission missing` or
-  `enter key: Accessibility permission missing`). In System Settings → Privacy & Security →
-  Accessibility, remove `espmic` (select it, press minus), then restart the receiver:
+- **Wispr doesn't react to BOOT, or PLUS doesn't press Enter (audio still streams).** The receiver
+  logs `Accessibility permission missing` or `enter key: Accessibility permission missing` when
+  its TCC grant no longer matches. `mac/install-receiver.sh` signs every build with a persistent
+  local self-signed identity in `~/Library/Application Support/espmic/signing/`, so
+  Accessibility/PostEvent permission normally survives rebuilds. If it is still missing (first
+  switch from the old ad-hoc binary, the `signing` directory was deleted/recreated, or the
+  install script warned that stable signing was unavailable), remove and re-add `espmic` once:
+  System Settings → Privacy & Security → Accessibility (`open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"`),
+  select `espmic`, press minus, restart the receiver, then toggle `espmic` on when it reappears:
   ```sh
   launchctl kickstart -k gui/$(id -u)/com.espmic.receiver
   ```
-  It requests access again and adds `espmic` to the list; toggle it on. The log must not say
-  `Accessibility permission missing` after that.
+  The log must not say `Accessibility permission missing` after that.
 - **Wispr records the wrong mic.** Select **Waveshare Mic** in Wispr's settings.
 - **Silence in recordings.** Run `system_profiler SPAudioDataType | grep -A5 "Waveshare Mic"`. If
   nothing shows, re-run `mac/driver/install.sh`.
@@ -357,9 +391,10 @@ than the Mac (mDNS does not cross subnets). Reinstalling without `ESPMIC_HOST` r
 to `espmic.local`. On a routed subnet UDP loss can be high; for reliable audio put the device on
 the same Wi-Fi as the Mac.
 
-Residual limits: the PSK and Wi-Fi password are compiled into the firmware, so anyone with physical
-access to the device can read them from flash; treat `~/.config/espmic` as secret (it now also
-contains `mac_key` and `device_pub`). Pairing is trust-on-first-use gated by the PSK: anyone who
+Residual limits: the PSK and Wi-Fi passwords are compiled into the firmware and also stored in
+plaintext in device NVS, so anyone with physical access to the device can read them from flash;
+treat `~/.config/espmic` as secret (it also contains `mac_key`, `device_pub`, and the remembered
+Wi-Fi list). Pairing is trust-on-first-use gated by the PSK: anyone who
 knows the PSK before the device is paired could pair first; erase NVS to reset pairing. The device
 is always the audio sender, so its nonce freshness is per boot; the receiver still rejects replays
 and invalid tags. A paired, connected device can request Return key taps (ENTER packets) at any
@@ -374,10 +409,12 @@ time; they are authenticated and replay-protected but not rate-limited.
 
 This stops and removes the `com.espmic.receiver` login agent, its binary and log, removes the
 `EspMic.driver` virtual audio device (restarting Core Audio), deletes `~/.config/espmic` unless
-`--keep-secrets` is given, and removes local build directories. The firmware on the device is
-untouched. macOS may keep a stale `espmic` entry in System Settings → Privacy & Security →
-Accessibility; select it and press minus to remove it. `./mac/install-receiver.sh --uninstall`
-removes only the receiver agent.
+`--keep-secrets` is given, removes the receiver's local signing keychain
+(`~/Library/Application Support/espmic/signing/`), and removes local build directories. The
+firmware on the device is untouched. macOS may keep a stale `espmic` entry in System Settings →
+Privacy & Security → Accessibility; select it and press minus to remove it.
+`./mac/install-receiver.sh --uninstall` removes only the receiver agent, binary and signing
+keychain.
 
 ## Layout
 

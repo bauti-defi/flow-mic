@@ -26,12 +26,21 @@ Audit date: 2026-12-26. What the project exposes on the Mac and on the LAN, and 
   unauthenticated/invalid packet(s)`, replay-drop summaries, and `rejected: unknown device <fp>
   (pinned <fp>)` in `~/Library/Logs/espmic.log`). No packet payload is acted on before
   authentication.
-- **Permissions:** Receiver requests only Accessibility + PostEvent (to synthesize Fn for Wispr
-  Flow and Return for the PLUS/Enter button). macOS pins these to the binary's cdhash;
-  `mac/install-receiver.sh` leaves the installed binary untouched when it is unchanged, and after
-  a binary change the user must remove and re-add `espmic` in System Settings (documented in
-  README Troubleshooting). Only the local user account can replace the binary (it lives in
-  `~/Library/Application Support/`).
+- **Permissions / code signing:** Receiver requests only Accessibility + PostEvent (to synthesize
+  Fn for Wispr Flow and Return for the PLUS/Enter button). macOS TCC pins these to the binary's
+  designated requirement (a cdhash for ad-hoc binaries). `mac/install-receiver.sh` signs every
+  receiver build with a persistent local self-signed identity in
+  `~/Library/Application Support/espmic/signing/`: a dedicated keychain (`identity.keychain-db`,
+  0600) with its password file (`keychain-password`, 0600), not added to the keychain search list
+  and used without prompting the login keychain. The designated requirement is
+  `identifier "com.espmic.receiver" and certificate leaf = H"<cert SHA-1>"`, independent of the
+  code hash, so rebuilding and replacing the receiver keeps the Accessibility/PostEvent grant.
+  Unchanged builds are detected (same CDHash, or byte-identical raw build for a pre-existing
+  ad-hoc binary) and the installed binary is left untouched. Upgrading an existing ad-hoc install,
+  or deleting the `signing` directory, changes the requirement and needs one manual remove/re-add
+  in System Settings. Only the local user account can replace the binary (it lives in
+  `~/Library/Application Support/`), and anyone who can run as that user can also read the
+  signing keychain and password.
 - **Secrets on disk:** `~/.config/espmic/psk` (64 hex), `~/.config/espmic/mac_key` (32-byte computer
   identity key), `~/.config/espmic/device_pub` (pinned device key), and
   `~/.config/espmic/wifi_secrets.h` are mode `0600` inside a `0700` directory. Secrets are
