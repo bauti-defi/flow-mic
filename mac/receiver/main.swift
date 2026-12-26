@@ -658,11 +658,8 @@ final class DictationKey {
     func cancelNow() {
         generation += 1
         tapEscape()
-        if handsFree {
-            handsFree = false
-        } else if isDown {
-            post(down: false)
-        }
+        handsFree = false
+        if isDown { post(down: false) }
     }
 
     /// Talk started: hold Fn.
@@ -690,6 +687,7 @@ final class DictationKey {
     }
 
     func endNow() {
+        generation += 1
         if handsFree {
             handsFree = false
             postSequence(isDown ? [false, true, false] : [true, false])  // one tap stops hands-free
@@ -699,11 +697,15 @@ final class DictationKey {
     }
 
     /// Posts key transitions `tapGap` apart without blocking the receiver queue.
+    /// A newer action invalidates pending transitions so they cannot fire after cancel/end/press.
     private func postSequence(_ downs: [Bool]) {
+        let seqGeneration = generation
         for (i, down) in downs.enumerated() {
-            queue.asyncAfter(deadline: .now() + Self.tapGap * Double(i)) { [self] in post(down: down) }
+            queue.asyncAfter(deadline: .now() + Self.tapGap * Double(i)) { [self] in
+                guard generation == seqGeneration else { return }
+                post(down: down)
+            }
         }
-        if let last = downs.last { isDown = last }  // final state, for decisions made meanwhile
     }
 
     private func post(down: Bool) {
@@ -1073,9 +1075,10 @@ final class Receiver: @unchecked Sendable {
     unowned let hub: ReceiverHub
     let device: PairedDevice
     let stream = AudioStream()
-    private let clientNonce: Data
-    private let macEphKey: P256.KeyAgreement.PrivateKey
-    private let macEphPub: Data
+    private var clientNonce: Data
+    private var macEphKey: P256.KeyAgreement.PrivateKey
+    private var macEphPub: Data
+    private var retiredDeviceNonces: [Data] = []
     private var unknownDeviceLogged = false
     private var lastAudio = Date.distantPast
     private var connection: NWConnection?
@@ -1106,6 +1109,15 @@ final class Receiver: @unchecked Sendable {
         let eph = P256.KeyAgreement.PrivateKey()
         self.macEphKey = eph
         self.macEphPub = eph.publicKey.x963Representation
+    }
+
+    /// Fresh client nonce and ephemeral key for every connection; paired with retired
+    /// device nonces, old ACKs/audio cannot be replayed across a device reboot.
+    private func rotateHandshake() {
+        clientNonce = Data((0..<clientNonceSize).map { _ in UInt8.random(in: 0...255) })
+        let eph = P256.KeyAgreement.PrivateKey()
+        macEphKey = eph
+        macEphPub = eph.publicKey.x963Representation
     }
 
     func shutdown() {
@@ -1159,6 +1171,7 @@ final class Receiver: @unchecked Sendable {
 
     private func connect() {
         connection?.cancel()
+        rotateHandshake()
         let conn = NWConnection(host: .init(device.host), port: .init(rawValue: devicePort)!, using: .udp)
         conn.stateUpdateHandler = { [device] state in
             switch state {
@@ -1253,6 +1266,10 @@ final class Receiver: @unchecked Sendable {
             let devPub = Data(data[(base + 109)..<(base + 174)])
             let sigField = Data(data[(base + 174)..<(base + 246)])
             let tag = Data(data[(base + 246)..<(base + 262)])
+            guard !retiredDeviceNonces.contains(dn) else {
+                rejectedPackets += 1
+                return
+            }
             guard let key = sessionKey(forDeviceNonce: dn, devEphPub: devEphPub) else {
                 rejectedPackets += 1
                 return
@@ -1295,6 +1312,10 @@ final class Receiver: @unchecked Sendable {
             // Duplicate ACK guard for the same device_nonce: strictly newer seq required.
             if dn == deviceNonce, let last = lastAckSeq, !seqNewer(seq, than: last) { return }
             let firstSession = sessionKey == nil || deviceNonce != dn
+            if let old = deviceNonce, old != dn {
+                retiredDeviceNonces.append(old)
+                if retiredDeviceNonces.count > 32 { retiredDeviceNonces.removeFirst() }
+            }
             sessionKey = key
             deviceNonce = dn
             lastAckSeq = seq
@@ -1360,20 +1381,23 @@ final class Receiver: @unchecked Sendable {
                     log("talk rate limited (\(hub.startLimit)/min): ignoring start [\(device.label)]")
                 }
             }
-            lastAudio = now
-            if flags & flagHandsFree != 0 && flags & flagEnd == 0 && !talkRejected {
-                hub.noteHandsFree(session: self, at: now)
-            }
-            talkPackets += 1
-            plain.withUnsafeBytes { raw in
-                for i in stride(from: 0, to: raw.count - 1, by: 2) {
-                    let s = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i, as: Int16.self))
-                    talkPeak = max(talkPeak, s == .min ? .max : abs(s))
+            let accepted = talkActive && !talkRejected
+            if accepted {
+                lastAudio = now
+                if flags & flagHandsFree != 0 && flags & flagEnd == 0 {
+                    hub.noteHandsFree(session: self, at: now)
                 }
-                stream.push(raw)
+                talkPackets += 1
+                plain.withUnsafeBytes { raw in
+                    for i in stride(from: 0, to: raw.count - 1, by: 2) {
+                        let s = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i, as: Int16.self))
+                        talkPeak = max(talkPeak, s == .min ? .max : abs(s))
+                    }
+                    stream.push(raw)
+                }
             }
             if flags & flagEnd != 0 {
-                hub.talkEnded(session: self, at: now)
+                if talkActive { hub.talkEnded(session: self, at: now) }
                 talkActive = false
                 talkRejected = false
             }

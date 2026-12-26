@@ -16,9 +16,6 @@ extern "C" {
 // partial refresh. Returns false if SPI setup failed.
 bool epaper_init(void);
 
-// Powers down the panel supply (GPIO6 high on the V2 board).
-void epaper_power_off(void);
-
 // Framebuffer drawing (black = ink, white = paper).
 void epaper_clear(void);
 void epaper_pixel(int x, int y, bool black);

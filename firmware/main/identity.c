@@ -334,20 +334,6 @@ bool identity_is_paired(void)
     return paired;
 }
 
-bool identity_mac_pub(uint8_t out[PUB_LEN])
-{
-    if (out == NULL) {
-        return false;
-    }
-    taskENTER_CRITICAL(&s_pin_mux);
-    const bool paired = s_ready && s_paired;
-    if (paired) {
-        memcpy(out, s_mac_pub, PUB_LEN);
-    }
-    taskEXIT_CRITICAL(&s_pin_mux);
-    return paired;
-}
-
 bool identity_mac_matches(const uint8_t mac_pub[PUB_LEN])
 {
     if (mac_pub == NULL) {
@@ -586,12 +572,6 @@ cleanup:
     mbedtls_mpi_free(&r);
     mbedtls_mpi_free(&s);
     return ok;
-}
-
-bool identity_verify_mac(const uint8_t mac_pub[PUB_LEN], const uint8_t *msg, size_t len,
-                         const uint8_t sig[SIG_LEN])
-{
-    return identity_verify(mac_pub, msg, len, sig);
 }
 
 void identity_fingerprint(const uint8_t pub[PUB_LEN], char out[IDENTITY_FP_LEN])

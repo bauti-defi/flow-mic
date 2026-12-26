@@ -1,5 +1,7 @@
 CONFIG_IDF_TARGET="esp32s3"
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+# Optimize for flash/RAM footprint; the app partition is tight around the wake model.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 CONFIG_FREERTOS_HZ=1000
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # AES DMA via polling: interrupt allocation after Wi-Fi init can fail and abort().

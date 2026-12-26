@@ -215,6 +215,8 @@ static atomic_bool s_cancel_request;  // ePaper PWR tap during a recording asks 
 static bool s_ww_ok;
 static atomic_int s_battery = 255;
 static atomic_bool s_charging;
+static bool send_ctrl(uint8_t type, char iv1, uint32_t *seq, const struct sockaddr_in *dst,
+                      const char *what);
 
 static SemaphoreHandle_t s_peer_lock;
 static struct sockaddr_in s_peer;
@@ -533,6 +535,15 @@ static void audio_task(void *arg) {
     int ww_active_count = 0;
     int64_t last_wake_reject_log_us = 0;
     bool tap_pending = false;  // ePaper: first short BOOT tap waiting to see if a second follows
+#define WAKE_COOLDOWN_US (1 * 1000 * 1000LL)
+#define WAKE_END(now_us, reason) do { \
+        wake_active = false; \
+        wake_speech = false; \
+        wake_cooldown_until_us = (now_us) + WAKE_COOLDOWN_US; \
+        ww_reset(); \
+        ww_streaming = false; \
+        ESP_LOGI(TAG, "wake session end (%s)", (reason)); \
+    } while (0)
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
     bool talk_raw_prev = false;
     bool second_tap_down = false;
@@ -652,11 +663,7 @@ static void audio_task(void *arg) {
         }
 
         // A button gesture takes over from an auto-started wake session.
-        if (wake_active && gesture.state != G_IDLE) {
-            ESP_LOGI(TAG, "wake session end (button)");
-            wake_active = false;
-            wake_cooldown_until_us = now + 1 * 1000 * 1000LL;
-        }
+        if (wake_active && gesture.state != G_IDLE) WAKE_END(now, "button");
 
         // Wake-word detection while idle, enabled and past the 1 s cooldown.
         // Quiet rooms skip the FFT/mel front end entirely; a 512 ms pre-roll is flushed
@@ -754,13 +761,7 @@ static void audio_task(void *arg) {
             else if (!wake_speech && now - wake_start_us >= WAKE_NO_SPEECH_US) why = "no speech";
             else if (wake_speech && now - wake_last_speech_us >= WAKE_SILENCE_US) why = "silence";
             else if (now - wake_start_us >= WAKE_SESSION_MAX_US) why = "timeout";
-            if (why) {
-                ESP_LOGI(TAG, "wake session end (%s)", why);
-                wake_active = false;
-                wake_cooldown_until_us = now + 1 * 1000 * 1000LL;
-                ww_reset();
-                ww_streaming = false;
-            }
+            if (why) WAKE_END(now, why);
         }
 
         // Submit/Cancel: LCD PLUS button; on ePaper BOOT tap = submit during a wake session,
@@ -777,14 +778,7 @@ static void audio_task(void *arg) {
             ESP_LOGI(TAG, "BOOT tap: %s", wake_active ? "submit" : (recording ? "cancel" : "enter"));
         }
         if (pwr_cancel) ESP_LOGI(TAG, "PWR tap: %s", recording ? "cancel" : "ignored");
-        if (boot_submit) {
-            wake_active = false;
-            wake_speech = false;
-            wake_cooldown_until_us = now + 1 * 1000 * 1000LL;
-            ww_reset();
-            ww_streaming = false;
-            ESP_LOGI(TAG, "wake session end (BOOT submit)");
-        }
+        if (boot_submit) WAKE_END(now, "BOOT submit");
 #else
         const bool enter_down = gpio_get_level(PIN_BTN_ENTER) == 0;
         const bool enter_event = enter_down && !enter_prev;
@@ -794,58 +788,14 @@ static void audio_task(void *arg) {
         (void)boot_submit;
 #endif
         if (cancel_event) {
-            if (have_peer && session_valid) {
-                uint8_t cpkt[CANCEL_PACKET_LEN];
-                pkt_hdr_t *ch = (pkt_hdr_t *)cpkt;
-                hdr_fill(ch, PKT_CANCEL, 0, cancel_seq);
-                uint8_t civ[12];
-                gcm_iv(civ, 'A', 'X', cancel_seq);
-                uint8_t dummy = 0;
-                xSemaphoreTake(s_gcm_lock, portMAX_DELAY);
-                const int crc = mbedtls_gcm_crypt_and_tag(&s_gcm_audio, MBEDTLS_GCM_ENCRYPT, 0, civ, sizeof(civ),
-                                                          cpkt, sizeof(pkt_hdr_t), &dummy, &dummy, GCM_TAG_LEN,
-                                                          cpkt + sizeof(pkt_hdr_t));
-                xSemaphoreGive(s_gcm_lock);
-                if (crc == 0 && sendto(s_sock, cpkt, sizeof(cpkt), 0, (struct sockaddr *)&dst, sizeof(dst)) >= 0) {
-                    ESP_LOGI(TAG, "cancel sent");
-                    cancel_seq++;
-                } else {
-                    ESP_LOGW(TAG, "cancel send failed");
-                }
-            } else {
-                ESP_LOGI(TAG, "cancel ignored: no session");
-            }
-            if (wake_active) {
-                wake_active = false;
-                wake_speech = false;
-                wake_cooldown_until_us = now + 1 * 1000 * 1000LL;
-                ww_reset();
-                ww_streaming = false;
-            }
+            if (have_peer && session_valid) send_ctrl(PKT_CANCEL, 'X', &cancel_seq, &dst, "cancel");
+            else ESP_LOGI(TAG, "cancel ignored: no session");
+            if (wake_active) WAKE_END(now, "cancel");
             gesture.state = G_CANCEL;  // stop streaming immediately; wait out a held button
             ESP_LOGI(TAG, "recording canceled");
         } else if (enter_event) {
-            if (have_peer && session_valid) {
-                uint8_t epkt[ENTER_PACKET_LEN];
-                pkt_hdr_t *eh = (pkt_hdr_t *)epkt;
-                hdr_fill(eh, PKT_ENTER, 0, enter_seq);
-                uint8_t eiv[12];
-                gcm_iv(eiv, 'A', 'E', enter_seq);
-                uint8_t dummy = 0;
-                xSemaphoreTake(s_gcm_lock, portMAX_DELAY);
-                const int erc = mbedtls_gcm_crypt_and_tag(&s_gcm_audio, MBEDTLS_GCM_ENCRYPT, 0, eiv, sizeof(eiv),
-                                                          epkt, sizeof(pkt_hdr_t), &dummy, &dummy, GCM_TAG_LEN,
-                                                          epkt + sizeof(pkt_hdr_t));
-                xSemaphoreGive(s_gcm_lock);
-                if (erc == 0 && sendto(s_sock, epkt, sizeof(epkt), 0, (struct sockaddr *)&dst, sizeof(dst)) >= 0) {
-                    ESP_LOGI(TAG, "enter sent");
-                    enter_seq++;
-                } else {
-                    ESP_LOGW(TAG, "enter send failed");
-                }
-            } else {
-                ESP_LOGI(TAG, "enter ignored: no session");
-            }
+            if (have_peer && session_valid) send_ctrl(PKT_ENTER, 'E', &enter_seq, &dst, "enter");
+            else ESP_LOGI(TAG, "enter ignored: no session");
         }
 
         const bool handsfree = gesture.state == G_LATCH_ARM || gesture.state == G_LATCHED ||
@@ -884,6 +834,8 @@ static void audio_task(void *arg) {
         was_talking = talking;
         atomic_store(&s_talking, talking);
     }
+#undef WAKE_END
+#undef WAKE_COOLDOWN_US
 }
 
 // ---------------------------------------------------------------- crypto
@@ -920,6 +872,29 @@ static void gcm_iv(uint8_t iv[12], char stream0, char stream1, uint32_t seq) {
     memset(iv + 8, 0, 4);
 }
 
+_Static_assert(ENTER_PACKET_LEN == CANCEL_PACKET_LEN, "control packet lengths differ");
+static bool send_ctrl(uint8_t type, char iv1, uint32_t *seq, const struct sockaddr_in *dst,
+                      const char *what) {
+    uint8_t pkt[ENTER_PACKET_LEN];
+    pkt_hdr_t *h = (pkt_hdr_t *)pkt;
+    hdr_fill(h, type, 0, *seq);
+    uint8_t iv[12];
+    gcm_iv(iv, 'A', iv1, *seq);
+    uint8_t dummy = 0;
+    xSemaphoreTake(s_gcm_lock, portMAX_DELAY);
+    const int rc = mbedtls_gcm_crypt_and_tag(&s_gcm_audio, MBEDTLS_GCM_ENCRYPT, 0, iv, sizeof(iv),
+                                             pkt, sizeof(pkt_hdr_t), &dummy, &dummy, GCM_TAG_LEN,
+                                             pkt + sizeof(pkt_hdr_t));
+    xSemaphoreGive(s_gcm_lock);
+    if (rc == 0 && sendto(s_sock, pkt, sizeof(pkt), 0, (struct sockaddr *)dst, sizeof *dst) >= 0) {
+        ESP_LOGI(TAG, "%s sent", what);
+        (*seq)++;
+        return true;
+    }
+    ESP_LOGW(TAG, "%s send failed", what);
+    return false;
+}
+
 // ---------------------------------------------------------------- network
 
 // Saved Wi-Fi networks live in their own NVS namespace ("wifi"), so normal
@@ -937,15 +912,22 @@ typedef struct {
 } wifi_store_t;
 
 static wifi_store_t s_wifi_nets;
+static SemaphoreHandle_t s_wifi_lock;
 static TaskHandle_t s_wifi_mgr;
+static atomic_uint s_wifi_gen;
 
 static bool wifi_store_upsert(const char *ssid, const char *pass) {
     if (!ssid || !pass || !ssid[0] || strlen(ssid) > 32 || strlen(pass) > 64) return false;
+    bool changed = false;
+    xSemaphoreTake(s_wifi_lock, portMAX_DELAY);
     for (unsigned i = 0; i < s_wifi_nets.count; i++) {
         if (strcmp(s_wifi_nets.nets[i].ssid, ssid) == 0) {
-            if (strcmp(s_wifi_nets.nets[i].pass, pass) == 0) return false;
-            strlcpy(s_wifi_nets.nets[i].pass, pass, sizeof s_wifi_nets.nets[i].pass);
-            return true;
+            if (strcmp(s_wifi_nets.nets[i].pass, pass) != 0) {
+                strlcpy(s_wifi_nets.nets[i].pass, pass, sizeof s_wifi_nets.nets[i].pass);
+                changed = true;
+            }
+            xSemaphoreGive(s_wifi_lock);
+            return changed;
         }
     }
     if (s_wifi_nets.count >= WIFI_MAX_NETS) {
@@ -953,9 +935,11 @@ static bool wifi_store_upsert(const char *ssid, const char *pass) {
                 sizeof(wifi_net_t) * (WIFI_MAX_NETS - 1));
         s_wifi_nets.count = WIFI_MAX_NETS - 1;
     }
-    wifi_net_t *n = &s_wifi_nets.nets[s_wifi_nets.count++];
+    wifi_net_t *n = &s_wifi_nets.nets[s_wifi_nets.count];
     strlcpy(n->ssid, ssid, sizeof n->ssid);
     strlcpy(n->pass, pass, sizeof n->pass);
+    s_wifi_nets.count++;
+    xSemaphoreGive(s_wifi_lock);
     return true;
 }
 
@@ -968,16 +952,21 @@ static bool wifi_store_valid(void) {
     return true;
 }
 
-static void wifi_store_save(void) {
+static bool wifi_store_save(void) {
+    wifi_store_t snap;
+    xSemaphoreTake(s_wifi_lock, portMAX_DELAY);
+    memcpy(&snap, &s_wifi_nets, sizeof snap);
+    xSemaphoreGive(s_wifi_lock);
     nvs_handle_t h;
     if (nvs_open("wifi", NVS_READWRITE, &h) != ESP_OK) {
         ESP_LOGW(TAG, "wifi: nvs open failed");
-        return;
+        return false;
     }
-    esp_err_t err = nvs_set_blob(h, "nets", &s_wifi_nets, sizeof s_wifi_nets);
+    esp_err_t err = nvs_set_blob(h, "nets", &snap, sizeof snap);
     if (err == ESP_OK) err = nvs_commit(h);
     if (err != ESP_OK) ESP_LOGW(TAG, "wifi: nvs save failed: %s", esp_err_to_name(err));
     nvs_close(h);
+    return err == ESP_OK;
 }
 
 static void wifi_store_load(void) {
@@ -1019,7 +1008,11 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 }
 
 static bool wifi_connect_best(void) {
-    if (s_wifi_nets.count == 0) return false;
+    wifi_store_t nets;
+    xSemaphoreTake(s_wifi_lock, portMAX_DELAY);
+    memcpy(&nets, &s_wifi_nets, sizeof nets);
+    xSemaphoreGive(s_wifi_lock);
+    if (nets.count == 0) return false;
     static wifi_ap_record_t recs[24];
     wifi_scan_config_t sc = {0};
     sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
@@ -1045,9 +1038,9 @@ static bool wifi_connect_best(void) {
     }
     int best_net = -1, best_rssi = -128;
     for (uint16_t i = 0; i < n; i++) {
-        for (unsigned j = 0; j < s_wifi_nets.count; j++) {
+        for (unsigned j = 0; j < nets.count; j++) {
             if (recs[i].ssid[0] &&
-                strcmp((const char *)recs[i].ssid, s_wifi_nets.nets[j].ssid) == 0 &&
+                strcmp((const char *)recs[i].ssid, nets.nets[j].ssid) == 0 &&
                 recs[i].authmode >= WIFI_AUTH_WPA2_PSK &&
                 recs[i].rssi > best_rssi) {
                 best_net = (int)j;
@@ -1057,12 +1050,12 @@ static bool wifi_connect_best(void) {
         }
     }
     if (best_net < 0) {
-        ESP_LOGI(TAG, "wifi: none of %u saved networks in range", (unsigned)s_wifi_nets.count);
+        ESP_LOGI(TAG, "wifi: none of %u saved networks in range", (unsigned)nets.count);
         return false;
     }
     wifi_config_t cfg = {0};
-    strlcpy((char *)cfg.sta.ssid, s_wifi_nets.nets[best_net].ssid, sizeof cfg.sta.ssid);
-    strlcpy((char *)cfg.sta.password, s_wifi_nets.nets[best_net].pass, sizeof cfg.sta.password);
+    strlcpy((char *)cfg.sta.ssid, nets.nets[best_net].ssid, sizeof cfg.sta.ssid);
+    strlcpy((char *)cfg.sta.password, nets.nets[best_net].pass, sizeof cfg.sta.password);
     // Refuse open/WEP/WPA1 downgrade; accept WPA2/WPA3 and enable PMF when the AP supports it.
     cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     cfg.sta.pmf_cfg.capable = true;
@@ -1072,7 +1065,7 @@ static bool wifi_connect_best(void) {
         ESP_LOGW(TAG, "wifi set_config failed: %s", esp_err_to_name(err));
         return false;
     }
-    ESP_LOGI(TAG, "wifi: connecting to \"%s\" (rssi %d)", s_wifi_nets.nets[best_net].ssid, best_rssi);
+    ESP_LOGI(TAG, "wifi: connecting to \"%s\" (rssi %d)", nets.nets[best_net].ssid, best_rssi);
     err = esp_wifi_connect();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "wifi connect failed: %s", esp_err_to_name(err));
@@ -1083,8 +1076,17 @@ static bool wifi_connect_best(void) {
 
 static void wifi_mgr_task(void *arg) {
     (void)arg;
+    uint32_t seen_gen = atomic_load(&s_wifi_gen);
     for (;;) {
+        const uint32_t gen = atomic_load(&s_wifi_gen);
         if (atomic_load(&s_wifi_up)) {
+            if (gen != seen_gen) {
+                seen_gen = gen;
+                esp_wifi_disconnect();
+                atomic_store(&s_wifi_up, false);
+                vTaskDelay(pdMS_TO_TICKS(300));
+                continue;
+            }
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
@@ -1093,6 +1095,7 @@ static void wifi_mgr_task(void *arg) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(3000));
             continue;
         }
+        seen_gen = gen;
         for (int i = 0; i < 30 && !atomic_load(&s_wifi_up); i++) {
             if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500)) > 0 && !atomic_load(&s_wifi_up)) break;
         }
@@ -1184,8 +1187,17 @@ static void wifi_provision_task(void *arg) {
                 fflush(stdout);
                 continue;
             }
-            if (wifi_store_upsert(ssid, pass)) wifi_store_save();
-            ESP_LOGI(TAG, "wifi: provisioned network (%u saved)", (unsigned)s_wifi_nets.count);
+            const bool changed = wifi_store_upsert(ssid, pass);
+            if (changed && !wifi_store_save()) {
+                printf("FLOWMIC_WIFI_ERR\n");
+                fflush(stdout);
+                continue;
+            }
+            if (changed) atomic_fetch_add(&s_wifi_gen, 1);
+            xSemaphoreTake(s_wifi_lock, portMAX_DELAY);
+            const unsigned saved = s_wifi_nets.count;
+            xSemaphoreGive(s_wifi_lock);
+            ESP_LOGI(TAG, "wifi: provisioned network (%u saved)", saved);
             printf("FLOWMIC_WIFI_OK\n");
             fflush(stdout);
             if (s_wifi_mgr) xTaskNotifyGive(s_wifi_mgr);
@@ -1221,7 +1233,8 @@ static void wifi_provision_task(void *arg) {
     vTaskDelete(NULL);
 }
 
-static void wifi_init(void) {
+// Start the radio before identity_init() so esp_fill_random() has true entropy for first-boot keygen.
+static void wifi_start(void) {
     wifi_store_load();
     esp_netif_create_default_wifi_sta();
     const wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
@@ -1232,14 +1245,13 @@ static void wifi_init(void) {
     cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     cfg.sta.pmf_cfg.capable = true;
     cfg.sta.pmf_cfg.required = false;
-    if (s_wifi_nets.count) {
-        strlcpy((char *)cfg.sta.ssid, s_wifi_nets.nets[0].ssid, sizeof(cfg.sta.ssid));
-        strlcpy((char *)cfg.sta.password, s_wifi_nets.nets[0].pass, sizeof(cfg.sta.password));
-    }
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
+}
+
+static void wifi_init(void) {
     xTaskCreate(wifi_mgr_task, "wifi_mgr", 6144, NULL, 4, &s_wifi_mgr);
     xTaskCreate(wifi_provision_task, "wifi_prov", 4096, NULL, 4, NULL);
 
@@ -1369,7 +1381,7 @@ static void net_task(void *arg) {
         memcpy(last_client, client_nonce, CLIENT_NONCE_LEN);
         last_sub_seq = in->seq;
         have_client = true;
-        if (changed) ESP_LOGI(TAG, "subscriber " IPSTR ":%u (authenticated)", IP2STR((esp_ip4_addr_t *)&from.sin_addr), ntohs(from.sin_port));
+        if (changed) ESP_LOGI(TAG, "subscriber %s:%u (authenticated)", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
         if (last_sub_us && now - last_sub_us > 2500 * 1000) {
             ESP_LOGW(TAG, "subscribe gap %lld ms", (now - last_sub_us) / 1000);
         }
@@ -1447,6 +1459,9 @@ static void battery_task(void *arg) {
     adc_cali_handle_t cali = NULL;
     const adc_cali_curve_fitting_config_t cc = {.unit_id = ADC_UNIT_1, .chan = BAT_ADC_CHANNEL, .atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT};
     const bool calibrated = adc_cali_create_scheme_curve_fitting(&cc, &cali) == ESP_OK;
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+    atomic_store(&s_charging, false);  // no charger-status GPIO wired on the ePaper V2 board
+#endif
 
     for (;;) {
         int raw = 0, mv = 0;
@@ -1456,9 +1471,7 @@ static void battery_task(void *arg) {
             pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
             atomic_store(&s_battery, pct);
         }
-#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
-        atomic_store(&s_charging, false);  // no charger-status GPIO wired on the ePaper V2 board
-#else
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
         atomic_store(&s_charging, gpio_get_level(PIN_CHARGING) == 0);
 #endif
         vTaskDelay(pdMS_TO_TICKS(5000));
@@ -2460,8 +2473,10 @@ void app_main(void) {
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     s_peer_lock = xSemaphoreCreateMutex();
     s_gcm_lock = xSemaphoreCreateMutex();
+    s_wifi_lock = xSemaphoreCreateMutex();
     mbedtls_gcm_init(&s_gcm_ack);
     mbedtls_gcm_init(&s_gcm_audio);
+    wifi_start();
     if (!identity_init()) {
         ESP_LOGE(TAG, "device identity init failed");
         abort();

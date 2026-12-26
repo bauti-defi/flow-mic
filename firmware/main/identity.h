@@ -38,9 +38,6 @@ const uint8_t *identity_device_pub(void);
 // true iff a computer pubkey is pinned and loaded.
 bool identity_is_paired(void);
 
-// Copy the pinned computer pubkey into `out`; false if unpaired or `out` is NULL.
-bool identity_mac_pub(uint8_t out[IDENTITY_PUB_LEN]);
-
 // Constant-time compare of `mac_pub` against the pinned computer key; false if unpaired.
 bool identity_mac_matches(const uint8_t mac_pub[IDENTITY_PUB_LEN]);
 
@@ -59,11 +56,6 @@ bool identity_sign(const uint8_t *msg, size_t len, uint8_t sig[IDENTITY_SIG_LEN]
 // ECDSA-SHA256 over `msg`. Works before identity_init() too (loads a local group if needed).
 bool identity_verify(const uint8_t pub[IDENTITY_PUB_LEN], const uint8_t *msg, size_t len,
                      const uint8_t sig[IDENTITY_SIG_LEN]);
-
-// Convenience wrapper: verify `sig` over `msg` using the supplied computer pubkey `mac_pub`.
-// Does not check the pin; use identity_mac_matches() for that.
-bool identity_verify_mac(const uint8_t mac_pub[IDENTITY_PUB_LEN], const uint8_t *msg, size_t len,
-                         const uint8_t sig[IDENTITY_SIG_LEN]);
 
 // Generate an ephemeral P-256 keypair in RAM (not persisted): 32-byte big-endian private
 // scalar and 65-byte uncompressed public point. Requires identity_init(). For per-session

@@ -70,6 +70,16 @@ if ser is None:
     print(f"error: cannot open {port}", file=sys.stderr)
     sys.exit(1)
 
+seen_got_ip = False
+scan_tail = ""
+
+def scan_output(text):
+    global seen_got_ip, scan_tail
+    combined = scan_tail + text
+    if "got ip " in combined:
+        seen_got_ip = True
+    scan_tail = combined[-16:]
+
 def read_until(needles, deadline):
     buf = ""
     while time.time() < deadline:
@@ -77,6 +87,7 @@ def read_until(needles, deadline):
         if chunk:
             text = chunk.decode("utf-8", "replace")
             buf += text
+            scan_output(text)
             sys.stdout.write(text)
             sys.stdout.flush()
             for n in needles:
@@ -101,8 +112,11 @@ for i, (ssid, passwd) in enumerate(networks):
         ser.close()
         sys.exit(1)
 
-# Wait until the device reports a DHCP lease.
-got = read_until(("got ip ",), time.time() + 25)
+# Wait until the device reports a DHCP lease (it may have arrived during a per-network wait).
+if not seen_got_ip:
+    got = read_until(("got ip ",), time.time() + 25)
+else:
+    got = "got ip "
 ser.close()
 if got is None:
     print("error: Wi-Fi provisioned, but the device did not get an IP address within 25 s", file=sys.stderr)

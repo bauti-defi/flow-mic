@@ -323,16 +323,6 @@ bool epaper_init(void) {
     return true;
 }
 
-void epaper_power_off(void) {
-    if (s_ready) {
-        epd_cmd(0x22);
-        epd_data(0xC7);
-        epd_cmd(0x20);
-        epd_wait_busy();
-    }
-    gpio_set_level(PIN_EPD_PWR, 1);  // panel supply off
-}
-
 void epaper_clear(void) {
     memset(s_fb, 0xFF, sizeof s_fb);
 }
