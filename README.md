@@ -254,15 +254,20 @@ when an authenticated receiver session exists (the session is re-checked before 
   temporary OFF default are switched on once by the `wake_default_v3` NVS migration; later toggles
   persist normally.
 - **How it behaves:** while idle the device scores every 50 ms (one CNN inference takes ~32 ms on
-  this board; the I2S DMA holds 80 ms so capture survives the stall). A score at or above
-  `WW_THRESHOLD` (0.50; `WW_TRIGGER_COUNT` = 1 in `firmware/main/wakeword_model.h`) and a recent
-  input peak of at least 1500 (~-27 dBFS) starts a hands-free session that ends on ~1.5 s silence,
-  4 s with no speech, peer loss, button press,
-  or 25 s max, followed by a 1 s cooldown. Wake is ignored for the first 10 s after boot (Wi-Fi
-  connection/first-subscribe transients produced near-silence high scores), and the FFT/mel front
-  end + CNN inference only run while audio is active (peak >= 1500), using a 512 ms pre-roll ring
-  flushed at activity onset, so an idle quiet room leaves the UI at full speed.
-  Button push-to-talk still works normally at any time.
+  this board; the I2S DMA holds 80 ms so capture survives the stall). A trigger requires
+  `WW_TRIGGER_COUNT` = 1, the firmware confirmation floor **0.60** (raising the header's
+  recall-first `WW_THRESHOLD` 0.50; live real hits measured 0.71–0.97), a recent input peak of at
+  least 1500 (~-27 dBFS), at least 150 ms of speech-level audio (peak >= 700) in the 800 ms model
+  window, and at least 20 ms of that activity in the newest 400 ms. The sustained-activity gates
+  reject short knocks/handling transients such as setting the device down on a table. An accepted
+  trigger starts a hands-free session that ends on ~1.5 s silence, 4 s with no speech, peer loss,
+  button press, or 25 s max, followed by a 1 s cooldown. Wake is ignored for the first 10 s after
+  boot (Wi-Fi connection/first-subscribe transients produced near-silence high scores), and the
+  FFT/mel front end + CNN inference only run while audio is active (peak >= 1500), using a 512 ms
+  pre-roll ring flushed at activity onset, so an idle quiet room leaves the UI at full speed.
+  Serial logs include `wake word: hey rick (... active A/B)` for accepted hits and a throttled
+  `wake candidate rejected (... active A/B)` when the score passed but the activity gate rejected
+  it. Button push-to-talk still works normally at any time.
   The screen toggle needs a real touch (two consecutive finger-down polls; first 1.2 s after boot
   ignored); a short middle-PWR press toggles immediately.
 - **Limitations (experimental):** the model is trained from synthetic macOS TTS voices plus
@@ -276,11 +281,15 @@ when an authenticated receiver session exists (the session is re-checked before 
   peak gate, 10 s boot guard, and activity-gated front end, a deliberate "hey rick" at 109 s
   logged score 0.71 / peak 3714 and opened hands-free (`6.7 s, 670 packets, 0 lost, peak -2.8
   dBFS`); the 109 s idle before it had no false triggers. Touch toggle was verified live; the
-  PWR short-press toggle was not separately exercised. Real-room false-trigger rate at 0.50 and
-  accents/distance recall remain lightly measured, and synthetic false-trigger rate at 0.97 is
-  high, so wake is on by default but not reliable enough for always-on use—toggle it off in noisy
-  rooms or re-tune first. A sweep on held-out data (`tools/wakeword/eval_ref.py`) gives safer
-  points, e.g. threshold 0.991 / N=2: recall 0.6275, 2 false triggers (~7.8/hour); threshold
+  PWR short-press toggle was not separately exercised. Random false triggers at 0.50 (including a
+  set-down on a table) motivated the firmware 0.60 confirmation floor and 150 ms / 20 ms activity
+  gates; on held-out synthetic-TTS positives those gates preserve recall 100/102 (0.9804) at 0.60,
+  but continuous negative speech/noise still scores high (~706 false triggers/hour before the
+  activity gate), so real-room false-trigger rate remains lightly measured. Real-world tuning
+  should record the serial `wake word` / `wake candidate rejected` lines and collected real
+  positives/negatives; toggle wake off in noisy rooms or retune first if it still misfires.
+  A sweep on held-out data (`tools/wakeword/eval_ref.py`) gives safer points, e.g. threshold
+  0.991 / N=2: recall 0.6275, 2 false triggers (~7.8/hour); threshold
   0.999 / N=1: recall 0.5098, 2 false triggers (~7.8/hour). It detects the phrase "hey rick" only.
 - **Retrain:** `tools/wakeword/` contains the synthetic TTS data generator,
   training/calibration script and a host parity test; running `train.py` regenerates

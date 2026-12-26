@@ -8,7 +8,7 @@ names, and local machine paths are intentionally not recorded here.
 | 0a | Physical buttons: left = talk (PTT), right = Enter/submit, middle = power/wake toggle | Done | `firmware/main/main.c` (left BOOT PTT, right PLUS ENTER), `firmware/main/Kconfig.projbuild`, `mac/receiver/main.swift` (Return injection, deferred while dictation is active) |
 | 1 | Fix Wispr Flow not triggering again | Done | receiver resets the audio replay window on a new device session (`mac/receiver/main.swift`) |
 | 2 | Clear visual feedback when the mic is open, keeping the green phosphor look | Done | inverse `REC` / `MIC OPEN` banner, pulsing border, and footer mode in `firmware/main/main.c` |
-| 3 | Voice wake word `hey rick` with an on/off toggle | Done | local CNN in `firmware/main/wakeword_model.h` + `wakeword.c`; threshold 0.50 / N=1, 1500 peak gate, 10 s boot guard, activity-gated front end with pre-roll; tap screen or short-press PWR toggles it; `tools/wakeword/` |
+| 3 | Voice wake word `hey rick` with an on/off toggle | Done | local CNN in `firmware/main/wakeword_model.h` + `wakeword.c`; firmware confirmation floor 0.60 / N=1, 1500 peak gate, 150 ms / 20 ms sustained-activity gates, 10 s boot guard, activity-gated front end with pre-roll; tap screen or short-press PWR toggles it; `tools/wakeword/` |
 | 4 | Portable repo; someone can clone and flash a new or wiped device | Done | `README.md`, `scripts/setup-wifi.sh`, `scripts/flash-firmware.sh`, `mac/driver/*`, `mac/install-receiver.sh`, `LICENSE` (GPL-3.0); clean clone and clean-device dogfood tracked below |
 | 5 | Keep everything uploaded to GitHub | Done | `bauti-defi/flow-mic`, branch `main`; secrets never committed |
 | 6 | Keep a list of recent requests | Done | this file |
@@ -24,6 +24,7 @@ names, and local machine paths are intentionally not recorded here.
 | 14 | Rename the project to a clearer non-confusing name; keep local machine/device state minimal | Done | Flow Mic / `flowmic` / `flow-mic` across firmware, receiver, driver, scripts, docs, LaunchAgent, mDNS, and config paths; clean clone/install dogfood |
 | 15 | Standard network security (encrypted link, no MITM/sniffing) and device stores no sensitive Mac data | Done | protocol v4: USB-pinned identities (`scripts/pair-device.sh`), ephemeral P-256 ECDH + HKDF-SHA256, AES-256-GCM all packets, distinct IV prefixes (CANCEL `'A','X'`), WPA2+ threshold/PMF; device stores only its own key, computer public key, and Wi-Fi creds; no PSK |
 | 16 | Select Flow Mic automatically in Wispr Flow when the device is synced, connected, and on | Done | `mac/receiver/main.swift` switches the macOS default input to `Flow Mic` on an authenticated session/device connect and restores the previous input after 8 s without packets or on shutdown; `README.md` documents Wispr Flow Auto-detect |
+| 17 | Tune `hey rick` wake word to stop random false triggers (e.g. setting device on table) | Done | `firmware/main/main.c`: firmware confirmation floor 0.60, 150 ms speech-level activity in 800 ms window, 20 ms recent activity; logs accepted/rejected candidates; flashed and reconnected; held-out TTS recall 100/102 |
 
 ## Notes
 

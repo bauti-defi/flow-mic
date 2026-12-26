@@ -150,16 +150,21 @@ header.)
 feeds `ww_push_16k()`, and scores every 50 ms while idle, enabled, not in a wake session, and
 past the 1 s cooldown. One inference takes ~32 ms on the ESP32-S3 (`-O3` in `wakeword.c`); the
 I2S DMA buffer is raised to 80 ms so capture survives the stall, and audio streaming pauses
-scoring. It starts a hands-free wake session when `WW_TRIGGER_COUNT` consecutive scores reach
-`WW_THRESHOLD` and an authenticated receiver peer/session exists. Wake sessions end on ~1.5 s of
-silence after speech, 4 s with no speech, peer loss, a button gesture, or 25 s max, then enter a
-1 s cooldown. Wake-word working buffers (~93 KB) come from PSRAM; without PSRAM `ww_init()`
-fails, the detector is forced off, and push-to-talk still works. The shipped header is the
-`model_v3` CNN weights (8893 params) with constants hand-tuned to threshold 0.97 / N=1 for the
-50 ms device cadence; on held-out synthetic-TTS voices at that operating point it measures recall
-0.8137 (83/102), 29 false triggers over 928.3 s of negative streams (112.46/hour), and 11/72
-hard-negative clips triggered (see section 4). Retraining with `train.py` calibrates at 50 ms /
-N=1 and exports matching constants. After regenerating `wakeword_model.h`, rebuild and flash:
+scoring. It starts a hands-free wake session when `WW_TRIGGER_COUNT` consecutive scores pass the
+firmware confirmation floor (`WAKE_CONFIRM_SCORE` 0.60; the header keeps the recall-first
+`WW_THRESHOLD` 0.50), at least 150 ms of speech-level audio (peak >= 700) is present in the 800 ms
+model window, at least 20 ms of that activity is in the newest 400 ms, and an authenticated
+receiver peer/session exists. The activity gates reject short handling/knocks like setting the
+device down on a table. Wake sessions end on ~1.5 s of silence after speech, 4 s with no speech,
+peer loss, a button gesture, or 25 s max, then enter a 1 s cooldown. Wake-word working buffers
+(~93 KB) come from PSRAM; without PSRAM `ww_init()` fails, the detector is forced off, and
+push-to-talk still works. The shipped header is the `model_v3` CNN weights (8893 params) with
+constants hand-tuned to threshold 0.97 / N=1 for the 50 ms device cadence; on held-out
+synthetic-TTS voices at that operating point it measures recall 0.8137 (83/102), 29 false triggers
+over 928.3 s of negative streams (112.46/hour), and 11/72 hard-negative clips triggered (see
+section 4). With the firmware's 0.60 confirmation floor and activity gates, held-out
+synthetic-TTS recall is 100/102 (0.9804). Retraining with `train.py` calibrates at 50 ms / N=1
+and exports matching constants. After regenerating `wakeword_model.h`, rebuild and flash:
 
 ```sh
 ./scripts/flash-firmware.sh
