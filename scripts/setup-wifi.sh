@@ -26,7 +26,6 @@ fi
 
 for v in "$ssid" "$pass"; do
     case "$v" in
-        *\"*|*\\*) echo "names/passwords containing \" or \\ are not supported" >&2; exit 1 ;;
         *[[:cntrl:]]*) echo "names/passwords containing control characters are not supported" >&2; exit 1 ;;
     esac
 done

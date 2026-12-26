@@ -482,8 +482,6 @@ static void gesture_step(gesture_ctx_t *g, bool pressed, int64_t now) {
         else if (now - g->latched_us > HANDSFREE_MAX_US) g->state = G_IDLE;
         break;
     case G_STOP:
-        if (!pressed) g->state = G_IDLE;
-        break;
     case G_CANCEL:
         if (!pressed) g->state = G_IDLE;
         break;
@@ -1007,6 +1005,13 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     }
 }
 
+static void wifi_sta_defaults(wifi_config_t *cfg) {
+    // Refuse open/WEP/WPA1 downgrade; accept WPA2/WPA3 and enable PMF when the AP supports it.
+    cfg->sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    cfg->sta.pmf_cfg.capable = true;
+    cfg->sta.pmf_cfg.required = false;
+}
+
 static bool wifi_connect_best(void) {
     wifi_store_t nets;
     xSemaphoreTake(s_wifi_lock, portMAX_DELAY);
@@ -1056,10 +1061,7 @@ static bool wifi_connect_best(void) {
     wifi_config_t cfg = {0};
     strlcpy((char *)cfg.sta.ssid, nets.nets[best_net].ssid, sizeof cfg.sta.ssid);
     strlcpy((char *)cfg.sta.password, nets.nets[best_net].pass, sizeof cfg.sta.password);
-    // Refuse open/WEP/WPA1 downgrade; accept WPA2/WPA3 and enable PMF when the AP supports it.
-    cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-    cfg.sta.pmf_cfg.capable = true;
-    cfg.sta.pmf_cfg.required = false;
+    wifi_sta_defaults(&cfg);
     err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "wifi set_config failed: %s", esp_err_to_name(err));
@@ -1113,19 +1115,6 @@ static int hex_val(char c) {
     return -1;
 }
 
-static bool unhex_token(const char *hex, char *out, size_t cap) {
-    const size_t n = strlen(hex);
-    if (n == 0 || (n & 1) || n / 2 >= cap) return false;
-    for (size_t i = 0; i < n / 2; i++) {
-        const int hi = hex_val(hex[i * 2]);
-        const int lo = hex_val(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return false;
-        out[i] = (char)((hi << 4) | lo);
-    }
-    out[n / 2] = '\0';
-    return true;
-}
-
 static bool unhex_fixed(const char *hex, uint8_t *out, size_t len) {
     if (strlen(hex) != len * 2) return false;
     for (size_t i = 0; i < len; i++) {
@@ -1134,6 +1123,14 @@ static bool unhex_fixed(const char *hex, uint8_t *out, size_t len) {
         if (hi < 0 || lo < 0) return false;
         out[i] = (uint8_t)((hi << 4) | lo);
     }
+    return true;
+}
+
+static bool unhex_token(const char *hex, char *out, size_t cap) {
+    const size_t n = strlen(hex);
+    if (n == 0 || (n & 1) || n / 2 >= cap) return false;
+    if (!unhex_fixed(hex, (uint8_t *)out, n / 2)) return false;
+    out[n / 2] = '\0';
     return true;
 }
 
@@ -1242,9 +1239,7 @@ static void wifi_start(void) {
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL));
     wifi_config_t cfg = {0};
-    cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-    cfg.sta.pmf_cfg.capable = true;
-    cfg.sta.pmf_cfg.required = false;
+    wifi_sta_defaults(&cfg);
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
@@ -1381,7 +1376,11 @@ static void net_task(void *arg) {
         memcpy(last_client, client_nonce, CLIENT_NONCE_LEN);
         last_sub_seq = in->seq;
         have_client = true;
-        if (changed) ESP_LOGI(TAG, "subscriber %s:%u (authenticated)", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
+        if (changed) {
+            char ip[16];
+            inet_ntoa_r(from.sin_addr, ip, sizeof ip);
+            ESP_LOGI(TAG, "subscriber %s:%u (authenticated)", ip, ntohs(from.sin_port));
+        }
         if (last_sub_us && now - last_sub_us > 2500 * 1000) {
             ESP_LOGW(TAG, "subscribe gap %lld ms", (now - last_sub_us) / 1000);
         }

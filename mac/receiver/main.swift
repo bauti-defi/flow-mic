@@ -40,8 +40,7 @@ let ackPacketSize = 12 + clientNonceSize + deviceNonceSize + pubKeySize + pubKey
 let ackAADSize = ackPacketSize - 16  // 246
 let audioPlainSize = 960
 let audioPacketSize = 12 + audioPlainSize + 16
-let enterPacketSize = 12 + 16  // header || GCM tag over empty plaintext
-let cancelPacketSize = 12 + 16  // header || GCM tag over empty plaintext
+let controlPacketSize = 12 + 16  // header || GCM tag over empty plaintext
 let sessionInfo = Data("flowmic v4 session".utf8)
 
 let secretsDir = ProcessInfo.processInfo.environment["FLOWMIC_SECRETS_DIR"] ?? (NSHomeDirectory() + "/.config/flowmic")
@@ -617,36 +616,22 @@ final class DictationKey {
     }
 
     /// Device right button: tap Return (submit) on the Mac, independent of the Fn hotkey.
-    func tapReturn() {
-        guard CGPreflightPostEventAccess() else {
-            log("enter key: Accessibility permission missing")
-            _ = CGRequestPostEventAccess()
-            return
-        }
-        let source = CGEventSource(stateID: .hidSystemState)
-        guard let down = CGEvent(keyboardEventSource: source, virtualKey: Self.returnKeyCode, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: Self.returnKeyCode, keyDown: false) else {
-            log("enter key: could not create event")
-            return
-        }
-        down.flags = []  // do not inherit a held Fn modifier
-        up.flags = []
-        down.post(tap: .cghidEventTap)
-        queue.asyncAfter(deadline: .now() + Self.tapGap) { up.post(tap: .cghidEventTap) }
-    }
+    func tapReturn() { tapKey(Self.returnKeyCode, name: "enter key") }
 
     /// Recording was canceled by the device's right PLUS button: tap Escape (as if clicking
     /// Escape on the computer) while Wispr Flow is still recording, then release Fn / hands-free.
-    func tapEscape() {
+    func tapEscape() { tapKey(Self.escapeKeyCode, name: "cancel key") }
+
+    private func tapKey(_ code: CGKeyCode, name: String) {
         guard CGPreflightPostEventAccess() else {
-            log("cancel key: Accessibility permission missing")
+            log("\(name): Accessibility permission missing")
             _ = CGRequestPostEventAccess()
             return
         }
         let source = CGEventSource(stateID: .hidSystemState)
-        guard let down = CGEvent(keyboardEventSource: source, virtualKey: Self.escapeKeyCode, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: Self.escapeKeyCode, keyDown: false) else {
-            log("cancel key: could not create event")
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else {
+            log("\(name): could not create event")
             return
         }
         down.flags = []  // do not inherit a held Fn modifier
@@ -1127,6 +1112,28 @@ final class Receiver: @unchecked Sendable {
         stream.reset()
     }
 
+    /// Authenticate and replay-check an empty-payload Enter/Cancel packet; returns its sequence.
+    private func acceptControl(data: Data, base: Int, header: Data, seq: UInt32,
+                               iv1: UInt8, last: UInt32?) -> UInt32? {
+        guard data.count == controlPacketSize, let key = sessionKey else {
+            rejectedPackets += 1
+            return nil
+        }
+        let tag = Data(data[(base + 12)..<(base + 28)])
+        guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), iv1, seq)),
+              let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
+              (try? AES.GCM.open(box, using: key, authenticating: header)) != nil else {
+            rejectedPackets += 1
+            return nil
+        }
+        if let last = last, !seqNewer(seq, than: last) {
+            replayDrops += 1
+            return nil
+        }
+        noteHeard()
+        return seq
+    }
+
     func tick(now: Date) {
         // Device vanished mid-talk (reboot, out of range): never leave the key held.
         if talkActive && now.timeIntervalSince(lastAudio) > 1.5 {
@@ -1402,47 +1409,17 @@ final class Receiver: @unchecked Sendable {
                 talkRejected = false
             }
         case .enter:
-            guard data.count == enterPacketSize, let key = sessionKey else {
-                rejectedPackets += 1
-                return
+            if let accepted = acceptControl(data: data, base: base, header: header, seq: seq,
+                                            iv1: UInt8(ascii: "E"), last: lastEnterSeq) {
+                lastEnterSeq = accepted
+                hub.handleEnter(session: self)
             }
-            let tag = Data(data[(base + 12)..<(base + 28)])
-            guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "E"), seq)),
-                  let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
-                  (try? AES.GCM.open(box, using: key, authenticating: header)) != nil else {
-                rejectedPackets += 1
-                return
-            }
-            if let last = lastEnterSeq {
-                guard seqNewer(seq, than: last) else {
-                    replayDrops += 1
-                    return
-                }
-            }
-            lastEnterSeq = seq
-            noteHeard()
-            hub.handleEnter(session: self)
         case .cancel:
-            guard data.count == cancelPacketSize, let key = sessionKey else {
-                rejectedPackets += 1
-                return
+            if let accepted = acceptControl(data: data, base: base, header: header, seq: seq,
+                                            iv1: UInt8(ascii: "X"), last: lastCancelSeq) {
+                lastCancelSeq = accepted
+                hub.handleCancel(from: self)
             }
-            let tag = Data(data[(base + 12)..<(base + 28)])
-            guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "X"), seq)),
-                  let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
-                  (try? AES.GCM.open(box, using: key, authenticating: header)) != nil else {
-                rejectedPackets += 1
-                return
-            }
-            if let last = lastCancelSeq {
-                guard seqNewer(seq, than: last) else {
-                    replayDrops += 1
-                    return
-                }
-            }
-            lastCancelSeq = seq
-            noteHeard()
-            hub.handleCancel(from: self)
         case .subscribe:
             break
         }

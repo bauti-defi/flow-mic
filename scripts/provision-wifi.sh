@@ -113,10 +113,7 @@ for i, (ssid, passwd) in enumerate(networks):
         sys.exit(1)
 
 # Wait until the device reports a DHCP lease (it may have arrived during a per-network wait).
-if not seen_got_ip:
-    got = read_until(("got ip ",), time.time() + 25)
-else:
-    got = "got ip "
+got = "got ip " if seen_got_ip else read_until(("got ip ",), time.time() + 25)
 ser.close()
 if got is None:
     print("error: Wi-Fi provisioned, but the device did not get an IP address within 25 s", file=sys.stderr)
