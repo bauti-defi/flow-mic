@@ -608,7 +608,6 @@ static void audio_task(void *arg) {
         bool stop_cancel_event = false;
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
         bool tap_event = false;
-        bool wake_submit_event = false;
 #endif
         bool pressed;
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
@@ -836,7 +835,6 @@ static void audio_task(void *arg) {
             else if (!wake_speech && now - wake_start_us >= WAKE_NO_SPEECH_US) why = "no speech";
             else if (wake_speech && now - wake_last_speech_us >= WAKE_SILENCE_US) why = "silence";
             else if (now - wake_start_us >= WAKE_SESSION_MAX_US) why = "timeout";
-            if (why && gesture.stop_pending) why = NULL;  // wait out BOOT tap decision
             if (why) {
                 ESP_LOGI(TAG, "wake session end (%s)", why);
                 wake_active = false;
@@ -853,12 +851,10 @@ static void audio_task(void *arg) {
         const bool recording = gesture.state != G_IDLE || wake_active;
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
         const bool pwr_cancel = atomic_exchange(&s_cancel_request, false);
-        const bool boot_submit = wake_submit_event && wake_active;
         const bool cancel_event = (pwr_cancel && recording) || stop_cancel_event;
         const bool enter_event = tap_event && !recording;
         if (tap_event) ESP_LOGI(TAG, "BOOT tap: enter");
         if (stop_cancel_event) ESP_LOGI(TAG, "BOOT tap: cancel");
-        if (wake_submit_event) ESP_LOGI(TAG, "BOOT double-tap: submit");
         if (pwr_cancel) ESP_LOGI(TAG, "PWR tap: %s", recording ? "cancel" : "ignored");
         if (boot_submit) {
             wake_active = false;
@@ -872,7 +868,6 @@ static void audio_task(void *arg) {
         const bool enter_down = gpio_get_level(PIN_BTN_ENTER) == 0;
         const bool enter_event = enter_down && !enter_prev;
         enter_prev = enter_down;
-        const bool cancel_event = (enter_event && recording) || stop_cancel_event;
         const bool boot_submit = false;
         (void)boot_submit;
 #endif
