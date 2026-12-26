@@ -29,15 +29,19 @@
 #include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
+#include "mbedtls/constant_time.h"
+#include "mbedtls/gcm.h"
+#include "mbedtls/md.h"
 #include "mdns.h"
 #include "nvs_flash.h"
-#include "wifi_secrets.h"  // WIFI_SSID / WIFI_PASS, gitignored
+#include "wifi_secrets.h"  // WIFI_SSID / WIFI_PASS / ESPMIC_PSK, outside the repo
 
 static const char *TAG = "espmic";
 
@@ -76,17 +80,48 @@ static const char *TAG = "espmic";
 #define HANDSFREE_MAX_US (10 * 60 * 1000000LL) // safety stop for a forgotten hands-free session
 #define PWR_HOLD_OFF_US  (3 * 1000 * 1000LL)
 
+// Wire protocol v2 (shared secret = ESPMIC_PSK, 32 bytes):
+//   SUBSCRIBE (Mac -> device)  12-byte header || client_nonce(16) || HMAC-SHA256(32)
+//     HMAC key PSK, message "ESPMSUB" || header || client_nonce.
+//   ACK (device -> Mac)        12-byte header || device_nonce(16) || AES-GCM tag(16)
+//   AUDIO (device -> Mac)      12-byte header || AES-GCM ciphertext(960) || tag(16)
+//   session key = HKDF-SHA256(ikm=PSK, salt=client_nonce||device_nonce, info="espmic v2 session")
+//   GCM IV = ('A','C') or ('A','U') || 2 zero bytes || uint64 LE seq; header is the AAD.
+//   ACK plaintext is empty (device_nonce is in the AAD alongside the header).
+#define PROTO_VERSION    2
+#define PSK_LEN          32
+#define CLIENT_NONCE_LEN 16
+#define DEVICE_NONCE_LEN 16
+#define SUB_HMAC_LEN     32
+#define GCM_TAG_LEN      16
+#define AUDIO_PLAIN_LEN  (FRAME_SAMPLES * (int)sizeof(int16_t))
+
 enum { PKT_SUBSCRIBE = 1, PKT_ACK = 2, PKT_AUDIO = 3 };
 enum { FLAG_START = 1 << 0, FLAG_END = 1 << 1, FLAG_CHARGING = 1 << 2, FLAG_HANDSFREE = 1 << 3 };
 
 typedef struct __attribute__((packed)) {
     char magic[4];    // "EMIC"
-    uint8_t version;  // 1
+    uint8_t version;  // PROTO_VERSION
     uint8_t type;     // PKT_*
     uint8_t flags;    // FLAG_*
     uint8_t battery;  // percent, 255 = unknown
     uint32_t seq;     // little endian, per packet type stream
 } pkt_hdr_t;
+
+#define SUBSCRIBE_PACKET_LEN (sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + SUB_HMAC_LEN)
+#define ACK_PACKET_LEN       (sizeof(pkt_hdr_t) + DEVICE_NONCE_LEN + GCM_TAG_LEN)
+#define AUDIO_PACKET_LEN     (sizeof(pkt_hdr_t) + AUDIO_PLAIN_LEN + GCM_TAG_LEN)
+
+static uint8_t s_psk[PSK_LEN];
+static uint8_t s_device_nonce[DEVICE_NONCE_LEN];  // fresh per boot; makes session keys unique
+static uint8_t s_session_key[PSK_LEN];            // guarded by s_peer_lock
+static bool s_session_valid;                      // guarded by s_peer_lock
+static atomic_uint s_session_gen;                 // bumped whenever the session key changes
+// One lock serializes hardware AES use between net_task (ACKs) and audio_task (frames);
+// each stream keeps its own context so setkey for one never clobbers the other's key.
+static SemaphoreHandle_t s_gcm_lock;
+static mbedtls_gcm_context s_gcm_ack;
+static mbedtls_gcm_context s_gcm_audio;
 
 #define LCD_W  240
 #define LCD_H  240
@@ -253,7 +288,7 @@ static bool peer_get(struct sockaddr_in *out, bool in_talk) {
 
 static void hdr_fill(pkt_hdr_t *h, uint8_t type, uint8_t flags, uint32_t seq) {
     memcpy(h->magic, "EMIC", 4);
-    h->version = 1;
+    h->version = PROTO_VERSION;
     h->type = type;
     h->flags = flags | (atomic_load(&s_charging) ? FLAG_CHARGING : 0);
     h->battery = (uint8_t)atomic_load(&s_battery);
@@ -314,14 +349,20 @@ static bool ptt_pressed(void) {
     return gpio_get_level(PIN_BTN_KEY) == 0 || gpio_get_level(PIN_BTN_BOOT) == 0;
 }
 
+static void gcm_iv(uint8_t iv[12], char stream0, char stream1, uint32_t seq);
+
 static void audio_task(void *arg) {
     static int16_t in[FRAME_SAMPLES * 2];
-    static uint8_t pkt[sizeof(pkt_hdr_t) + FRAME_SAMPLES * sizeof(int16_t)];
+    static int16_t pcm[FRAME_SAMPLES];
+    static uint8_t pkt[AUDIO_PACKET_LEN];
     pkt_hdr_t *hdr = (pkt_hdr_t *)pkt;
-    int16_t *out = (int16_t *)(pkt + sizeof(pkt_hdr_t));
     uint32_t seq = 0;
     bool was_talking = false;
     gesture_ctx_t gesture = {.state = G_IDLE};
+
+    uint8_t session_key[PSK_LEN];
+    uint32_t key_gen = 0;  // 0 means "no session key loaded yet"; s_session_gen starts at 0
+    bool session_valid = false;
 
     for (;;) {
         if (esp_codec_dev_read(s_mic, in, sizeof(in)) != ESP_CODEC_DEV_OK) {
@@ -329,11 +370,11 @@ static void audio_task(void *arg) {
             continue;
         }
         for (int i = 0; i < FRAME_SAMPLES; i++) {
-            out[i] = (int16_t)(((int32_t)in[2 * i] + in[2 * i + 1]) / 2);
+            pcm[i] = (int16_t)(((int32_t)in[2 * i] + in[2 * i + 1]) / 2);
         }
         {
             const uint32_t w = atomic_load_explicit(&s_ring_w, memory_order_relaxed);
-            for (int i = 0; i < FRAME_SAMPLES; i++) s_ring[(w + i) & (SCOPE_SAMPLES * 2 - 1)] = out[i];
+            for (int i = 0; i < FRAME_SAMPLES; i++) s_ring[(w + i) & (SCOPE_SAMPLES * 2 - 1)] = pcm[i];
             atomic_store_explicit(&s_ring_w, w + FRAME_SAMPLES, memory_order_release);
         }
 
@@ -352,17 +393,103 @@ static void audio_task(void *arg) {
             esp_wifi_set_ps(talking ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
             ESP_LOGI(TAG, "talk %s", talking ? "start" : "end");
         }
-        if ((talking || was_talking) && have_peer) {
+        const uint32_t gen = atomic_load_explicit(&s_session_gen, memory_order_acquire);
+        if (gen != key_gen) {
+            xSemaphoreTake(s_peer_lock, portMAX_DELAY);
+            memcpy(session_key, s_session_key, PSK_LEN);
+            session_valid = s_session_valid;
+            xSemaphoreGive(s_peer_lock);
+            key_gen = gen;
+            if (session_valid) {
+                xSemaphoreTake(s_gcm_lock, portMAX_DELAY);
+                // Re-init: IDF's HW GCM computes the GHASH key H only once per context
+                // (gcm_state == INIT), so a re-keyed context would otherwise reuse the old H.
+                mbedtls_gcm_init(&s_gcm_audio);
+                mbedtls_gcm_setkey(&s_gcm_audio, MBEDTLS_CIPHER_ID_AES, session_key, PSK_LEN * 8);
+                xSemaphoreGive(s_gcm_lock);
+            }
+        }
+        if ((talking || was_talking) && have_peer && session_valid) {
             const uint8_t flags = (talking ? (was_talking ? 0 : FLAG_START) : FLAG_END) |
                                   (handsfree ? FLAG_HANDSFREE : 0);
-            hdr_fill(hdr, PKT_AUDIO, flags, seq++);
-            if (sendto(s_sock, pkt, sizeof(pkt), 0, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
-                ESP_LOGW(TAG, "audio sendto failed: errno %d", errno);
+            hdr_fill(hdr, PKT_AUDIO, flags, seq);
+            uint8_t iv[12];
+            gcm_iv(iv, 'A', 'U', seq);
+            xSemaphoreTake(s_gcm_lock, portMAX_DELAY);
+            const int rc = mbedtls_gcm_crypt_and_tag(&s_gcm_audio, MBEDTLS_GCM_ENCRYPT, AUDIO_PLAIN_LEN,
+                                                     iv, sizeof(iv), pkt, sizeof(pkt_hdr_t),
+                                                     (const uint8_t *)pcm, pkt + sizeof(pkt_hdr_t),
+                                                     GCM_TAG_LEN, pkt + sizeof(pkt_hdr_t) + AUDIO_PLAIN_LEN);
+            xSemaphoreGive(s_gcm_lock);
+            if (rc == 0) {
+                if (sendto(s_sock, pkt, sizeof(pkt), 0, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
+                    ESP_LOGW(TAG, "audio sendto failed: errno %d", errno);
+                }
+            } else {
+                ESP_LOGW(TAG, "audio gcm failed: -0x%04x", -rc);
             }
+            seq++;
         }
         was_talking = talking;
         atomic_store(&s_talking, talking);
     }
+}
+
+// ---------------------------------------------------------------- crypto
+
+static bool psk_load(void) {
+    const char *hex = ESPMIC_PSK;
+    if (strlen(hex) != PSK_LEN * 2) return false;
+    for (int i = 0; i < PSK_LEN; i++) {
+        int v = 0;
+        for (int k = 0; k < 2; k++) {
+            const char c = hex[2 * i + k];
+            const int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+                        : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+            if (d < 0) return false;
+            v = (v << 4) | d;
+        }
+        s_psk[i] = (uint8_t)v;
+    }
+    return true;
+}
+
+static const mbedtls_md_info_t *sha256_info(void) {
+    return mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+}
+
+static void hmac_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+    mbedtls_md_hmac(sha256_info(), s_psk, PSK_LEN, data, len, out);
+}
+
+// HKDF-SHA256 producing 32 bytes: extract (salt = client||device nonce, ikm = PSK),
+// then one expand block T(1) = HMAC(PRK, info || 0x01).
+static bool session_key_derive(const uint8_t client_nonce[CLIENT_NONCE_LEN], uint8_t out[PSK_LEN]) {
+    static const char info[] = "espmic v2 session";
+    uint8_t salt[CLIENT_NONCE_LEN + DEVICE_NONCE_LEN];
+    memcpy(salt, client_nonce, CLIENT_NONCE_LEN);
+    memcpy(salt + CLIENT_NONCE_LEN, s_device_nonce, DEVICE_NONCE_LEN);
+    const mbedtls_md_info_t *md = sha256_info();
+    if (!md) return false;
+    uint8_t prk[32];
+    int rc = mbedtls_md_hmac(md, salt, sizeof(salt), s_psk, PSK_LEN, prk);
+    if (rc != 0) return false;
+    uint8_t expand[sizeof(info) - 1 + 1];
+    memcpy(expand, info, sizeof(info) - 1);
+    expand[sizeof(info) - 1] = 0x01;
+    rc = mbedtls_md_hmac(md, prk, sizeof(prk), expand, sizeof(expand), out);
+    memset(prk, 0, sizeof(prk));
+    return rc == 0;
+}
+
+// 12-byte GCM IV: 2-char stream prefix ('A','C' ack / 'A','U' audio), 2 zeros, uint64 LE seq.
+static void gcm_iv(uint8_t iv[12], char stream0, char stream1, uint32_t seq) {
+    iv[0] = (uint8_t)stream0;
+    iv[1] = (uint8_t)stream1;
+    iv[2] = 0;
+    iv[3] = 0;
+    for (int i = 0; i < 4; i++) iv[4 + i] = (uint8_t)(seq >> (8 * i));
+    memset(iv + 8, 0, 4);
 }
 
 // ---------------------------------------------------------------- network
@@ -409,35 +536,97 @@ static void net_task(void *arg) {
         .sin_port = htons(UDP_PORT),
         .sin_addr.s_addr = htonl(INADDR_ANY),
     };
-    ESP_ERROR_CHECK(bind(s_sock, (const struct sockaddr *)&bind_addr, sizeof(bind_addr)) == 0 ? ESP_OK : ESP_FAIL);
+    if (bind(s_sock, (const struct sockaddr *)&bind_addr, sizeof(bind_addr)) != 0) {
+        ESP_LOGE(TAG, "udp bind failed: errno %d", errno);
+        vTaskDelete(NULL);
+        return;
+    }
 
     uint32_t ack_seq = 0;
     int64_t last_sub_us = 0;
+    uint8_t last_client[CLIENT_NONCE_LEN];
+    bool have_client = false;
+    uint32_t last_sub_seq = 0;
+    bool rejected_logged = false;
+
     for (;;) {
-        uint8_t buf[64];
+        uint8_t buf[128];
         struct sockaddr_in from;
         socklen_t from_len = sizeof(from);
         const int n = recvfrom(s_sock, buf, sizeof(buf), 0, (struct sockaddr *)&from, &from_len);
-        if (n < (int)sizeof(pkt_hdr_t)) continue;
+        if (n != (int)SUBSCRIBE_PACKET_LEN) continue;
         const pkt_hdr_t *in = (const pkt_hdr_t *)buf;
-        if (memcmp(in->magic, "EMIC", 4) != 0 || in->version != 1 || in->type != PKT_SUBSCRIBE) continue;
+        if (memcmp(in->magic, "EMIC", 4) != 0 || in->version != PROTO_VERSION || in->type != PKT_SUBSCRIBE) continue;
 
+        const uint8_t *client_nonce = buf + sizeof(pkt_hdr_t);
+        const uint8_t *tag = client_nonce + CLIENT_NONCE_LEN;
+        uint8_t mac_input[7 + sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN];
+        memcpy(mac_input, "ESPMSUB", 7);
+        memcpy(mac_input + 7, buf, sizeof(pkt_hdr_t));
+        memcpy(mac_input + 7 + sizeof(pkt_hdr_t), client_nonce, CLIENT_NONCE_LEN);
+        uint8_t mac[32];
+        hmac_sha256(mac_input, sizeof(mac_input), mac);
+        if (mbedtls_ct_memcmp(mac, tag, sizeof(mac)) != 0) {
+            if (!rejected_logged) {
+                ESP_LOGW(TAG, "subscribe rejected: bad auth");
+                rejected_logged = true;
+            }
+            continue;
+        }
+        // Replay guard: same client nonce must use a strictly newer seq.
+        if (have_client && memcmp(last_client, client_nonce, CLIENT_NONCE_LEN) == 0 && in->seq <= last_sub_seq) continue;
+        rejected_logged = false;
+
+        uint8_t key[PSK_LEN];
+        if (!session_key_derive(client_nonce, key)) {
+            ESP_LOGW(TAG, "session key derive failed");
+            continue;
+        }
         const int64_t now = esp_timer_get_time();
         xSemaphoreTake(s_peer_lock, portMAX_DELAY);
         const bool changed = s_peer.sin_addr.s_addr != from.sin_addr.s_addr || s_peer.sin_port != from.sin_port;
         s_peer = from;
         s_peer_seen_us = now;
+        memcpy(s_session_key, key, PSK_LEN);
+        s_session_valid = true;
+        atomic_fetch_add(&s_session_gen, 1);
         xSemaphoreGive(s_peer_lock);
-        if (changed) ESP_LOGI(TAG, "subscriber " IPSTR ":%u", IP2STR((esp_ip4_addr_t *)&from.sin_addr), ntohs(from.sin_port));
+        memcpy(last_client, client_nonce, CLIENT_NONCE_LEN);
+        last_sub_seq = in->seq;
+        have_client = true;
+        if (changed) ESP_LOGI(TAG, "subscriber " IPSTR ":%u (authenticated)", IP2STR((esp_ip4_addr_t *)&from.sin_addr), ntohs(from.sin_port));
         if (last_sub_us && now - last_sub_us > 2500 * 1000) {
             ESP_LOGW(TAG, "subscribe gap %lld ms", (now - last_sub_us) / 1000);
         }
         last_sub_us = now;
 
-        pkt_hdr_t ack;
-        hdr_fill(&ack, PKT_ACK, 0, ack_seq++);
-        if (sendto(s_sock, &ack, sizeof(ack), 0, (struct sockaddr *)&from, sizeof(from)) < 0) {
-            ESP_LOGW(TAG, "ack sendto failed: errno %d", errno);
+        // ACK: header || device_nonce || GCM tag over empty plaintext, AAD = header || device_nonce.
+        uint8_t ack[ACK_PACKET_LEN];
+        pkt_hdr_t *ah = (pkt_hdr_t *)ack;
+        hdr_fill(ah, PKT_ACK, 0, ack_seq);
+        uint8_t *dn = ack + sizeof(pkt_hdr_t);
+        memcpy(dn, s_device_nonce, DEVICE_NONCE_LEN);
+        uint8_t aad[sizeof(pkt_hdr_t) + DEVICE_NONCE_LEN];
+        memcpy(aad, ack, sizeof(pkt_hdr_t));
+        memcpy(aad + sizeof(pkt_hdr_t), dn, DEVICE_NONCE_LEN);
+        uint8_t iv[12];
+        gcm_iv(iv, 'A', 'C', ack_seq);
+        ack_seq++;
+        uint8_t dummy = 0;
+        xSemaphoreTake(s_gcm_lock, portMAX_DELAY);
+        // Re-init before re-keying; see audio_task: HW GCM caches H per context until init.
+        mbedtls_gcm_init(&s_gcm_ack);
+        const int gcm_rc = mbedtls_gcm_setkey(&s_gcm_ack, MBEDTLS_CIPHER_ID_AES, key, PSK_LEN * 8) == 0
+                               ? mbedtls_gcm_crypt_and_tag(&s_gcm_ack, MBEDTLS_GCM_ENCRYPT, 0, iv, sizeof(iv), aad, sizeof(aad),
+                                                           &dummy, &dummy, GCM_TAG_LEN, dn + DEVICE_NONCE_LEN)
+                               : -1;
+        xSemaphoreGive(s_gcm_lock);
+        if (gcm_rc == 0) {
+            if (sendto(s_sock, ack, sizeof(ack), 0, (struct sockaddr *)&from, sizeof(from)) < 0) {
+                ESP_LOGW(TAG, "ack sendto failed: errno %d", errno);
+            }
+        } else {
+            ESP_LOGW(TAG, "ack gcm failed");
         }
     }
 }
@@ -564,6 +753,10 @@ static inline void lum_max(int x, int y, uint8_t v) {
     }
 }
 
+static inline void lum_set(int x, int y, uint8_t v) {
+    if ((unsigned)x < LCD_W && (unsigned)y < LCD_H) s_lum[y * LCD_W + x] = v;
+}
+
 static void ui_hline(int y, int x0, int x1, uint8_t v) {
     for (int x = x0; x <= x1; x++) lum_max(x, y, v);
 }
@@ -599,6 +792,20 @@ static void ui_text(int x, int y, const char *s, uint8_t v) {
 
 static void ui_text_right(int xr, int y, const char *s, uint8_t v) {
     ui_text(xr - ui_text_w(s), y, s, v);
+}
+
+// Dark-on-bright variant for inverse-video banners (writes instead of max-blending).
+static void ui_text_set(int x, int y, const char *s, uint8_t v) {
+    for (; *s; s++) {
+        const char *p = strchr(FONT_CHARS, *s);
+        const uint8_t *g = FONT_DATA[p ? (size_t)(p - FONT_CHARS) : 0];
+        for (int col = 0; col < 5; col++) {
+            for (int row = 0; row < 7; row++) {
+                if (g[col] & (1 << row)) lum_set(x + col, y + row, v);
+            }
+        }
+        x += 6;
+    }
 }
 
 static inline void persist_max(int x, int y, uint8_t v) {
@@ -803,11 +1010,24 @@ static void ui_task(void *arg) {
         else ui_idle_wave(&idle_phase);
 
         // Static HUD layer.
+        const bool talking = atomic_load(&s_talking);
+        const uint32_t fno = frame++;
+        const bool flash = ((fno / 14) & 1) == 0;  // ~0.5 s blink at ~19 fps
         memset(s_lum, 0, LCD_W * LCD_H);
-        ui_text(8, UI_Y_HDR, "SIGNAL INPUT", 200);
-        ui_text_right(232, UI_Y_HDR, ui_status(), 160);
+        if (talking) {
+            // Recording: inverse-video REC banner across the header, pulsing brightness.
+            const uint8_t bar = flash ? 238 : 168;
+            for (int yy = 3; yy <= 14; yy++) {
+                for (int xx = 4; xx <= 235; xx++) lum_set(xx, yy, bar);
+            }
+            ui_text_set(9, 5, "REC", 0);
+            ui_text_right(232, 5, "TX ACTIVE", 0);
+        } else {
+            ui_text(8, UI_Y_HDR, "SIGNAL INPUT", 200);
+            ui_text_right(232, UI_Y_HDR, ui_status(), 160);
+        }
         ui_hline(UI_Y_SEP1, 8, 232, 60);
-        ui_frame(8, UI_SCOPE_T, 231, UI_SCOPE_B, 44);
+        ui_frame(8, UI_SCOPE_T, 231, UI_SCOPE_B, talking ? 155 : 44);
         ui_text(12, UI_LABEL_Y, "ACOUSTIC MONITOR", 120);
         ui_text_right(228, UI_LABEL_Y, "GAIN 30DB", 120);
         ui_grid();
@@ -826,13 +1046,11 @@ static void ui_task(void *arg) {
         ui_text(172, UI_RD_VALUE_Y, v3, 215);
         ui_hline(UI_Y_SEP2, 8, 232, 45);
 
-        const uint32_t fno = frame++;
-        const bool talking = atomic_load(&s_talking);
-        const uint8_t ind = talking ? 240 : (((fno / 14) & 1) == 0 ? 170 : 28);
+        const uint8_t ind = talking ? 245 : (flash ? 170 : 28);
         for (int yy = UI_FOOT_Y + 1; yy < UI_FOOT_Y + 6; yy++) {
             for (int xx = 8; xx < 13; xx++) lum_max(xx, yy, ind);
         }
-        ui_text(18, UI_FOOT_Y, "GAIN 30DB", 130);
+        ui_text(18, UI_FOOT_Y, talking ? "RECORDING" : "STANDBY", talking ? 225 : 130);
         const int b = atomic_load(&s_battery);
         if (b == 255) snprintf(batt, sizeof batt, "BAT --%%");
         else snprintf(batt, sizeof batt, "BAT %d%%%s", b, atomic_load(&s_charging) ? " CHG" : "");
@@ -876,6 +1094,14 @@ void app_main(void) {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     s_peer_lock = xSemaphoreCreateMutex();
+    s_gcm_lock = xSemaphoreCreateMutex();
+    mbedtls_gcm_init(&s_gcm_ack);
+    mbedtls_gcm_init(&s_gcm_audio);
+    if (!psk_load()) {
+        ESP_LOGE(TAG, "ESPMIC_PSK in wifi_secrets.h must be 64 hex characters");
+        abort();
+    }
+    esp_fill_random(s_device_nonce, sizeof(s_device_nonce));
 
     lcd_init();
 
@@ -893,7 +1119,7 @@ void app_main(void) {
 
     wifi_init();
 
-    xTaskCreate(net_task, "net", 4096, NULL, 5, NULL);
+    xTaskCreate(net_task, "net", 6144, NULL, 5, NULL);
     xTaskCreatePinnedToCore(audio_task, "audio", 6144, NULL, 6, NULL, 1);
     xTaskCreate(ui_task, "ui", 8192, NULL, 3, NULL);
     xTaskCreate(battery_task, "battery", 3072, NULL, 2, NULL);

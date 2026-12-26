@@ -7,6 +7,7 @@
 import AudioToolbox
 import CoreAudio
 import CoreGraphics
+import CryptoKit
 import Foundation
 import Network
 import os
@@ -22,6 +23,50 @@ let flagEnd: UInt8 = 1 << 1
 let flagCharging: UInt8 = 1 << 2
 let flagHandsFree: UInt8 = 1 << 3
 let headerSize = 12
+
+// Protocol v2 (must match firmware/main/main.c). Every accepted packet is authenticated;
+// anything with the wrong size, version, tag or sequence is dropped.
+let protoVersion: UInt8 = 2
+let clientNonceSize = 16
+let deviceNonceSize = 16
+let ackPacketSize = 12 + deviceNonceSize + 16
+let audioPlainSize = 960
+let audioPacketSize = 12 + audioPlainSize + 16
+let sessionInfo = Data("espmic v2 session".utf8)
+
+let secretsDir = ProcessInfo.processInfo.environment["ESPMIC_SECRETS_DIR"] ?? (NSHomeDirectory() + "/.config/espmic")
+
+/// The 32-byte pre-shared key: ESPMIC_PSK=<64 hex> or $ESPMIC_SECRETS_DIR/psk.
+func loadPSK() -> Data? {
+    var hex = ProcessInfo.processInfo.environment["ESPMIC_PSK"]
+    if hex == nil {
+        hex = try? String(contentsOfFile: secretsDir + "/psk", encoding: .utf8)
+    }
+    guard let h = hex?.trimmingCharacters(in: .whitespacesAndNewlines), h.count == 64 else { return nil }
+    var out = Data(capacity: 32)
+    var i = h.startIndex
+    while i < h.endIndex {
+        let j = h.index(i, offsetBy: 2)
+        guard let b = UInt8(h[i..<j], radix: 16) else { return nil }
+        out.append(b)
+        i = j
+    }
+    return out
+}
+
+/// Wrap-safe "seq is newer than last" check (rejects duplicates, replays and stale packets).
+func seqNewer(_ seq: UInt32, than last: UInt32) -> Bool {
+    let d = seq &- last
+    return d != 0 && d < 0x8000_0000
+}
+
+/// 12-byte GCM IV: stream prefix, 2 zeros, uint64 LE seq (matches firmware gcm_iv).
+func gcmIV(_ a: UInt8, _ b: UInt8, _ seq: UInt32) -> Data {
+    var iv = Data([a, b, 0, 0])
+    withUnsafeBytes(of: seq.littleEndian) { iv.append(contentsOf: $0) }
+    iv.append(contentsOf: [0, 0, 0, 0])
+    return iv
+}
 
 func log(_ message: String) {
     let ts = Date().formatted(.iso8601.time(includingFractionalSeconds: true))
@@ -193,7 +238,7 @@ final class DictationKey {
     static let tapGap: TimeInterval = 0.04
     let enabled = ProcessInfo.processInfo.environment["ESPMIC_PTT_KEY"]?.lowercased() != "none"
     private let queue: DispatchQueue
-    private var isDown = false
+    private(set) var isDown = false
     private(set) var handsFree = false
     private var generation = 0
 
@@ -205,6 +250,8 @@ final class DictationKey {
         if !CGPreflightPostEventAccess() {
             log("dictation key: Accessibility permission missing; requesting (System Settings > Privacy & Security > Accessibility)")
             _ = CGRequestPostEventAccess()
+        } else {
+            post(down: false)  // release a key a previous crash may have left held
         }
     }
 
@@ -269,12 +316,19 @@ final class Receiver: @unchecked Sendable {
     private let queue = DispatchQueue(label: "espmic.net")
     private let jitter: JitterBuffer
     private let dictationKey: DictationKey
+    private let psk: Data
+    private let pskHMACKey: SymmetricKey
+    private let clientNonce: Data
     private var lastAudio = Date.distantPast
     private var connection: NWConnection?
     private var connectionStarted = Date.distantPast
-    private var lastHeard = Date.distantPast  // any valid packet from the device
+    private var lastHeard = Date.distantPast  // any authenticated packet from the device
     private var subscribeSeq: UInt32 = 0
+    private var sessionKey: SymmetricKey?
+    private var deviceNonce: Data?
+    private var lastAckSeq: UInt32?
     private var lastAudioSeq: UInt32?
+    private var rejectedPackets = 0
     private var talkPackets = 0
     private var talkLost = 0
     private var talkStarted = Date()
@@ -282,9 +336,24 @@ final class Receiver: @unchecked Sendable {
     private var lastStatus = ""
     private var timer: DispatchSourceTimer?
 
-    init(jitter: JitterBuffer) {
+    // Bounds the receiver enforces on an untrusted device (env-overridable for tests).
+    let holdCap: TimeInterval = Double(ProcessInfo.processInfo.environment["ESPMIC_HOLD_CAP_S"] ?? "") ?? 120
+    let handsFreeCap: TimeInterval = Double(ProcessInfo.processInfo.environment["ESPMIC_HANDSFREE_CAP_S"] ?? "") ?? 600
+    let startLimit: Int = Int(ProcessInfo.processInfo.environment["ESPMIC_START_LIMIT"] ?? "") ?? 20
+    private var talkActive = false
+    private var holdStarted = Date.distantPast
+    private var handsFreeStarted = Date.distantPast
+    private var holdCapped = false
+    private var handsFreeCapped = false
+    private var talkRejected = false
+    private var startTimes: [Date] = []
+
+    init(jitter: JitterBuffer, psk: Data, clientNonce: Data) {
         self.jitter = jitter
         self.dictationKey = DictationKey(queue: queue)
+        self.psk = psk
+        self.pskHMACKey = SymmetricKey(data: psk)
+        self.clientNonce = clientNonce
     }
 
     var dictationKeyEnabled: Bool { dictationKey.enabled }
@@ -307,11 +376,26 @@ final class Receiver: @unchecked Sendable {
 
     private func tick() {
         let now = Date()
+        // Hard caps, enforced here regardless of what the device claims.
+        if dictationKey.handsFree && !handsFreeCapped && now.timeIntervalSince(handsFreeStarted) > handsFreeCap {
+            handsFreeCapped = true
+            log("hands-free cap (\(Int(handsFreeCap))s): releasing key")
+            dictationKey.endNow()
+        }
+        if dictationKey.isDown && !holdCapped && talkActive && now.timeIntervalSince(holdStarted) > holdCap {
+            holdCapped = true
+            log("hold cap (\(Int(holdCap))s): releasing key")
+            dictationKey.endNow()
+        }
         // Device vanished mid-talk (reboot, out of range): never leave the key held.
         if dictationKey.isActive && now.timeIntervalSince(lastAudio) > 1.5 {
             log("talk aborted: no audio for 1.5s")
             dictationKey.endNow()
-            lastAudioSeq = nil
+            talkActive = false
+        }
+        if rejectedPackets > 0 {
+            log("rejected \(rejectedPackets) unauthenticated/invalid packet(s)")
+            rejectedPackets = 0
         }
         // Re-resolve espmic.local if the device went quiet (reboot, new DHCP lease).
         if connection == nil || (now.timeIntervalSince(lastHeard) > 5 && now.timeIntervalSince(connectionStarted) > 5) {
@@ -319,6 +403,24 @@ final class Receiver: @unchecked Sendable {
             connect()
         }
         sendSubscribe()
+    }
+
+    private func allowStart(at now: Date) -> Bool {
+        startTimes.removeAll { now.timeIntervalSince($0) > 60 }
+        guard startTimes.count < startLimit else { return false }
+        startTimes.append(now)
+        return true
+    }
+
+    private func sessionKey(forDeviceNonce dn: Data) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: psk),
+                               salt: clientNonce + dn, info: sessionInfo, outputByteCount: 32)
+    }
+
+    private func noteHeard() {
+        let now = Date()
+        if now.timeIntervalSince(lastHeard) > 5 { log("device connected") }
+        lastHeard = now
     }
 
     private func connect() {
@@ -338,12 +440,23 @@ final class Receiver: @unchecked Sendable {
 
     private func sendSubscribe() {
         guard let connection, connection.state == .ready else { return }  // queued sends would just be cancelled
-        var packet = Data("EMIC".utf8)
-        packet.append(contentsOf: [1, PacketType.subscribe.rawValue, 0, 0])
-        withUnsafeBytes(of: subscribeSeq.littleEndian) { packet.append(contentsOf: $0) }
+        let seq = subscribeSeq
         subscribeSeq &+= 1
+        var header = Data("EMIC".utf8)
+        header.append(contentsOf: [protoVersion, PacketType.subscribe.rawValue, 0, 0])
+        withUnsafeBytes(of: seq.littleEndian) { header.append(contentsOf: $0) }
+        var macInput = Data("ESPMSUB".utf8)
+        macInput.append(header)
+        macInput.append(clientNonce)
+        let mac = Data(HMAC<SHA256>.authenticationCode(for: macInput, using: pskHMACKey))
+        var packet = header
+        packet.append(clientNonce)
+        packet.append(mac)
         connection.send(content: packet, completion: .contentProcessed { error in
-            if let error { log("send failed: \(error)") }
+            if let error {
+                if case .posix(let code) = error, code == .ECANCELED { return }
+                log("send failed: \(error)")
+            }
         })
     }
 
@@ -356,54 +469,117 @@ final class Receiver: @unchecked Sendable {
     }
 
     private func handle(_ data: Data) {
-        guard data.count >= headerSize, data.prefix(4) == Data("EMIC".utf8), data[data.startIndex + 4] == 1,
-              let type = PacketType(rawValue: data[data.startIndex + 5]) else { return }
-        let flags = data[data.startIndex + 6]
-        let battery = data[data.startIndex + 7]
+        let base = data.startIndex
+        guard data.count >= headerSize, data.prefix(4) == Data("EMIC".utf8),
+              data[base + 4] == protoVersion,
+              let type = PacketType(rawValue: data[base + 5]) else { return }
+        let flags = data[base + 6]
+        let battery = data[base + 7]
         let seq = data.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self)) }
-        if lastHeard.timeIntervalSinceNow < -5 { log("device connected") }
-        lastHeard = Date()
+        let header = Data(data.prefix(headerSize))
 
         switch type {
         case .ack:
+            guard data.count == ackPacketSize else {
+                rejectedPackets += 1
+                return
+            }
+            let dn = Data(data[(base + 12)..<(base + 28)])
+            let tag = Data(data[(base + 28)..<(base + 44)])
+            let key = sessionKey(forDeviceNonce: dn)
+            guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "C"), seq)),
+                  let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
+                  (try? AES.GCM.open(box, using: key, authenticating: header + dn)) != nil else {
+                rejectedPackets += 1
+                return
+            }
+            if dn == deviceNonce, let last = lastAckSeq, !seqNewer(seq, than: last) { return }
+            let firstSession = sessionKey == nil || deviceNonce != dn
+            sessionKey = key
+            deviceNonce = dn
+            lastAckSeq = seq
+            if firstSession { log("session authenticated") }
+            noteHeard()
             let status = "battery \(battery == 255 ? "?" : "\(battery)%")\(flags & flagCharging != 0 ? " (charging)" : "")"
             if status != lastStatus {
                 log(status)
                 lastStatus = status
             }
         case .audio:
-            if flags & flagStart != 0 {
-                jitter.reset()
-                lastAudioSeq = nil
-                talkPackets = 0
-                talkLost = 0
-                talkStarted = Date()
-                talkPeak = 0
-                dictationKey.press()
-                log("talk start")
+            guard data.count == audioPacketSize, let key = sessionKey else {
+                rejectedPackets += 1
+                return
             }
-            lastAudio = Date()
-            if flags & flagHandsFree != 0 && !dictationKey.handsFree && flags & flagEnd == 0 {
-                dictationKey.enterHandsFree()
-                log("hands-free on")
+            let plainStart = base + 12
+            let plainEnd = plainStart + audioPlainSize
+            let ciphertext = Data(data[plainStart..<plainEnd])
+            let tag = Data(data[plainEnd..<(plainEnd + 16)])
+            guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "U"), seq)),
+                  let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag),
+                  let plain = try? AES.GCM.open(box, using: key, authenticating: header) else {
+                rejectedPackets += 1
+                return
             }
+            // Replay protection: strictly increasing sequence, never reset mid-session.
             if let last = lastAudioSeq {
-                guard seq &- last < 0x8000_0000, seq != last else { return }  // late or duplicate
+                guard seqNewer(seq, than: last) else { return }
                 talkLost += Int(seq &- last) - 1
             }
             lastAudioSeq = seq
+            noteHeard()
+            let now = Date()
+
+            if flags & flagStart != 0 {
+                if talkActive {
+                    log("talk restart without end")
+                    dictationKey.endNow()
+                }
+                jitter.reset()
+                talkPackets = 0
+                talkLost = 0
+                talkStarted = now
+                talkPeak = 0
+                talkActive = true
+                holdCapped = false
+                handsFreeCapped = false
+                handsFreeStarted = .distantPast
+                if allowStart(at: now) {
+                    talkRejected = false
+                    holdStarted = now
+                    dictationKey.press()
+                    log("talk start")
+                } else {
+                    talkRejected = true
+                    log("talk rate limited (\(startLimit)/min): ignoring start")
+                }
+            }
+            lastAudio = now
+            if flags & flagHandsFree != 0 && flags & flagEnd == 0 && !talkRejected && !handsFreeCapped {
+                if !dictationKey.handsFree {
+                    dictationKey.enterHandsFree()
+                    handsFreeStarted = now
+                    log("hands-free on")
+                }
+            }
             talkPackets += 1
-            data.withUnsafeBytes { raw in
-                let pcm = UnsafeRawBufferPointer(rebasing: raw[headerSize...])
-                for i in stride(from: 0, to: pcm.count - 1, by: 2) {
-                    let s = Int16(littleEndian: pcm.loadUnaligned(fromByteOffset: i, as: Int16.self))
+            plain.withUnsafeBytes { raw in
+                for i in stride(from: 0, to: raw.count - 1, by: 2) {
+                    let s = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i, as: Int16.self))
                     talkPeak = max(talkPeak, s == .min ? .max : abs(s))
                 }
-                jitter.push(pcm)
+                jitter.push(raw)
             }
             if flags & flagEnd != 0 {
-                dictationKey.end(after: jitter.drain() + 0.3)
-                let secs = Date().timeIntervalSince(talkStarted)
+                if !talkRejected {
+                    if holdCapped || handsFreeCapped { dictationKey.endNow() }
+                    else { dictationKey.end(after: jitter.drain() + 0.3) }
+                }
+                talkActive = false
+                talkRejected = false
+                holdCapped = false
+                handsFreeCapped = false
+                handsFreeStarted = .distantPast
+                let secs = now.timeIntervalSince(talkStarted)
                 let peakDB = 20 * log10(max(Double(talkPeak), 1) / 32768)
                 log(String(format: "talk end: %.1fs, %d packets, %d lost, %d underruns, peak %.1f dBFS",
                            secs, talkPackets, talkLost, jitter.underruns, peakDB))
@@ -420,9 +596,14 @@ guard let feed = deviceID(forUID: feedDeviceUID) else {
     log("fatal: virtual device \(feedDeviceUID) not found; install mac/driver first")
     exit(1)
 }
+guard let psk = loadPSK() else {
+    log("fatal: no pre-shared key; run scripts/setup-wifi.sh (expected \(secretsDir)/psk)")
+    exit(1)
+}
+let clientNonce = Data((0..<clientNonceSize).map { _ in UInt8.random(in: 0...255) })
 let jitter = JitterBuffer()
 let outputUnit = startOutput(device: feed, jitter: jitter)
-let receiver = Receiver(jitter: jitter)
+let receiver = Receiver(jitter: jitter, psk: psk, clientNonce: clientNonce)
 receiver.start()
 
 // Release a held dictation key before exiting on SIGINT/SIGTERM.
@@ -434,5 +615,5 @@ for sig in [SIGINT, SIGTERM] {
     source.resume()
     signalSources.append(source)
 }
-log("espmic receiver running; subscribing to \(deviceHost):\(devicePort); dictation key \(receiver.dictationKeyEnabled ? "Fn" : "off")")
+log("espmic receiver running; subscribing to \(deviceHost):\(devicePort) (protocol v2, authenticated); dictation key \(receiver.dictationKeyEnabled ? "Fn" : "off")")
 dispatchMain()

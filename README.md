@@ -65,8 +65,10 @@ To restore the original firmware later:
 ./scripts/setup-wifi.sh
 ```
 
-This writes `~/.config/espmic/wifi_secrets.h` with mode 0600, outside the repo. The firmware build
-reads it from there, or from `$ESPMIC_SECRETS_DIR`. Never put credentials in the repo.
+This writes `~/.config/espmic/wifi_secrets.h` and `~/.config/espmic/psk` (both mode 0600, dir 0700),
+outside the repo. `psk` is a random 32-byte pre-shared key (64 hex chars) shared by the firmware and
+the receiver for encrypting the link; re-running the script keeps an existing `psk`. The firmware
+build reads the files from there, or from `$ESPMIC_SECRETS_DIR`. Never put credentials in the repo.
 
 ### 4. Build and flash the firmware
 
@@ -100,6 +102,9 @@ verifies the exact upstream commit.
 This builds `mac/receiver/main.swift` and installs it as a login agent (`com.espmic.receiver`),
 which starts at login and restarts if it crashes. Logs go to `~/Library/Logs/espmic.log`.
 
+The receiver needs the PSK from `~/.config/espmic/psk` (or `ESPMIC_PSK=<64 hex>`); it logs a clear
+error and exits if the key is missing or malformed.
+
 On first run, macOS asks for two permissions:
 
 - **Local Network**: allow it, otherwise the receiver can't reach the device.
@@ -108,7 +113,8 @@ On first run, macOS asks for two permissions:
   Cmd-Shift-G and enter `~/Library/Application Support/espmic/espmic`. After granting, restart it
   with `launchctl kickstart -k gui/$(id -u)/com.espmic.receiver`.
 
-Rebuilding the receiver changes its code signature, so macOS may ask for Accessibility again.
+Rebuilding the receiver changes its code signature, so macOS may ask for Accessibility again
+(see Troubleshooting).
 
 ### 7. Wispr Flow
 
@@ -128,44 +134,82 @@ To use the device as a plain microphone without Wispr, run the receiver with
 | Press PWR | Power on |
 
 The screen is a monochrome green phosphor CRT scope: live waveform with fading trails, grid and
-centreline, segmented VU meter, frequency / amplitude / dB readouts and battery. The header shows
-`SIGNAL INPUT` and the link state: `SYSTEM NOMINAL` (ready), `TX ACTIVE` (streaming), `AWAITING
-HOST` (receiver not running or unreachable), `NO CARRIER` (button held without a Mac), or `LINK
-DOWN`. With no audio it shows a faint idle sine and `--- HZ`.
+centreline, segmented VU meter, frequency / amplitude / dB readouts and battery.
+
+Recording state is unmistakable: while streaming (the button is held or hands-free is active) the
+header becomes an inverse-video `REC` / `TX ACTIVE` banner that pulses, the scope frame brightens,
+and the footer reads `RECORDING` with a solid indicator. Idle it shows `SIGNAL INPUT` and a dim
+`STANDBY` footer, plus the link state: `SYSTEM NOMINAL` (ready), `AWAITING HOST` (receiver not
+running or unreachable), `NO CARRIER` (button held without a Mac), or `LINK DOWN`. With no audio it
+shows a faint idle sine and `--- HZ`.
 
 ## Troubleshooting
 
 - **Status says `AWAITING HOST`.** Check that the receiver is running (`tail -f ~/Library/Logs/espmic.log`)
   and that `ping espmic.local` works. Guest networks often isolate clients from each other.
-- **Wispr doesn't react to the button (audio still streams).** macOS ties event-posting permission
-  to the exact binary hash of the receiver, so it breaks silently after a receiver rebuild. Run:
+- **Wispr doesn't react to the button (audio still streams).** macOS ties Accessibility/PostEvent
+  permission to the exact binary hash of the receiver, so it breaks silently after a receiver
+  rebuild. In System Settings → Privacy & Security → Accessibility, remove `espmic` (select it,
+  press minus), then restart the receiver:
   ```sh
-  tccutil reset PostEvent
   launchctl kickstart -k gui/$(id -u)/com.espmic.receiver
   ```
-  then in System Settings → Privacy & Security → Accessibility toggle `espmic` off and on again
-  (or remove it and re-add `~/Library/Application Support/espmic/espmic`). The log must not say
+  It requests access again and adds `espmic` to the list; toggle it on. The log must not say
   `Accessibility permission missing` after that.
 - **Wispr records the wrong mic.** Select **Waveshare Mic** in Wispr's settings.
 - **Silence in recordings.** Run `system_profiler SPAudioDataType | grep -A5 "Waveshare Mic"`. If
   nothing shows, re-run `mac/driver/install.sh`.
 - **Bench test without pressing buttons.** `idf.py -DESPMIC_SELFTEST=1 build flash` simulates a
-  button hold for 8 s out of every 12 s. Rebuild with `-DESPMIC_SELFTEST=0` afterwards.
+  button hold for 8 s out of every 12 s (the Mac presses Fn on every simulated talk, so stop the
+  receiver first if you don't want Wispr triggered). Rebuild with `-DESPMIC_SELFTEST=0` afterwards.
 
-## Known limitations (hardening planned)
+## Security model
 
-- **Audio is plaintext UDP on the LAN.** Anyone on the same network can listen while you talk or
-  spoof packets, including ones that trigger Fn.
-- **Wi-Fi password storage.** The password is compiled into the firmware and stored in the device's
-  flash and in `firmware/build/`, which is gitignored.
+The link is authenticated and encrypted with protocol v2 using the 32-byte PSK stored in
+`~/.config/espmic/psk` (compiled into the firmware from `wifi_secrets.h`):
+
+- **SUBSCRIBE** (Mac → device): 60 bytes = header (12) ‖ client nonce (16) ‖ HMAC-SHA256 (32, key
+  PSK). The device rejects wrong-HMAC packets and ignores stale replays of the current client nonce.
+- **Session key**: HKDF-SHA256(ikm = PSK, salt = client nonce ‖ device nonce, info =
+  `"espmic v2 session"`). The device nonce is fresh per boot.
+- **ACK** (device → Mac): 44 bytes = header (12) ‖ device nonce (16) ‖ AES-256-GCM tag (16, empty
+  plaintext, AAD = header ‖ device nonce).
+- **AUDIO** (device → Mac): 988 bytes = header (12) ‖ AES-256-GCM ciphertext (960 = 10 ms 48 kHz
+  mono) ‖ tag (16, AAD = header). IV = stream prefix (`AC` / `AU`) ‖ 2 zeros ‖ uint64 LE sequence.
+- The receiver accepts only exact packet sizes, verifies every tag, and enforces strictly newer
+  sequence numbers per stream (replays are dropped and counted in the log).
+
+Bounds are enforced on the Mac, which never trusts the device:
+
+| Limit | Default | Override |
+|---|---|---|
+| Hold-to-talk cap (releases Fn) | 120 s | `ESPMIC_HOLD_CAP_S` |
+| Hands-free cap | 600 s | `ESPMIC_HANDSFREE_CAP_S` |
+| Talk starts per rolling minute | 20 | `ESPMIC_START_LIMIT` |
+| Audio-loss release (Fn released after silence) | 1.5 s | — |
+
+The receiver only ever injects the Fn key, never arbitrary keystrokes. Other environment knobs:
+`ESPMIC_HOST` (default `espmic.local`), `ESPMIC_SECRETS_DIR`, `ESPMIC_PSK`, `ESPMIC_PTT_KEY=none`
+(disable Fn).
+
+Residual limits: the PSK and Wi-Fi password are compiled into the firmware, so anyone with physical
+access to the device can read them from flash; treat `~/.config/espmic` as secret. The device is
+always the audio sender, so its freshness is per boot; the receiver still rejects replays and
+invalid tags.
 
 ## Uninstall
 
 ```sh
-./mac/install-receiver.sh --uninstall
-sudo rm -rf /Library/Audio/Plug-Ins/HAL/EspMic.driver && sudo killall coreaudiod
-rm -rf ~/.config/espmic
+./scripts/uninstall.sh                # receiver + driver + secrets + build output (asks for admin password)
+./scripts/uninstall.sh --keep-secrets # keep ~/.config/espmic
 ```
+
+This stops and removes the `com.espmic.receiver` login agent, its binary and log, removes the
+`EspMic.driver` virtual audio device (restarting Core Audio), deletes `~/.config/espmic` unless
+`--keep-secrets` is given, and removes local build directories. The firmware on the device is
+untouched. macOS may keep a stale `espmic` entry in System Settings → Privacy & Security →
+Accessibility; select it and press minus to remove it. `./mac/install-receiver.sh --uninstall`
+removes only the receiver agent.
 
 ## Layout
 
@@ -175,4 +219,5 @@ mac/driver/       builds and installs the Waveshare Mic virtual device (BlackHol
 mac/receiver/     Swift receiver: UDP -> virtual device, button -> Fn
 mac/install-receiver.sh
 scripts/setup-wifi.sh
+scripts/uninstall.sh
 ```

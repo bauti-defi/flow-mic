@@ -1,4 +1,6 @@
 idf_component_register(SRCS "main.c" INCLUDE_DIRS ".")
+# main depends on every component implicitly; just add mbedtls (built into ESP-IDF).
+target_link_libraries(${COMPONENT_LIB} PRIVATE mbedtls)
 
 # Wi-Fi credentials live outside the repo (default ~/.config/espmic/wifi_secrets.h, mode 0600).
 if(DEFINED ENV{ESPMIC_SECRETS_DIR})
