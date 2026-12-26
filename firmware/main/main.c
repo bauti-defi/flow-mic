@@ -78,6 +78,9 @@ static const char *TAG = "flowmic";
 #define PIN_TP_RST      ((gpio_num_t)CONFIG_FLOWMIC_PIN_TP_RST)
 #define BAT_ADC_CHANNEL ((adc_channel_t)CONFIG_FLOWMIC_BAT_ADC_CHANNEL)
 #define TOUCH_I2C_ADDR  0x15  // CST816S capacitive touch controller
+#define TOUCH_TOGGLE_MIN_US (350 * 1000LL)  // deliberate hold; reject brief ghost touches
+#define TOUCH_TOGGLE_MAX_US (1200 * 1000LL) // resting/held contact must not toggle
+#define TOUCH_LOUD_GUARD_US (500 * 1000LL)  // ignore touches during/just after loud impacts
 
 // ---- Audio / protocol ----
 #define SAMPLE_RATE      48000
@@ -183,6 +186,7 @@ static int16_t s_scope[SCOPE_SAMPLES];
 
 static atomic_bool s_wifi_up;
 static atomic_bool s_talking;
+static atomic_llong s_last_loud_us;
 static atomic_bool s_ptt;
 static atomic_bool s_handsfree;
 static atomic_bool s_wake_on;
@@ -552,6 +556,7 @@ static void audio_task(void *arg) {
         ww_active_count += frame_active ? 1 : 0;
         ww_active_wr++;
         if (ww_active_wr >= WW_FRAMES) ww_active_wr = 0;
+        if (frame_peak >= WAKE_ACTIVITY_PEAK) atomic_store(&s_last_loud_us, now);
         if (wake_eligible) {
             if (frame_peak > wake_peak) wake_peak = frame_peak;
             if (frame_peak >= WAKE_ACTIVITY_PEAK) ww_last_loud_us = now;
@@ -1851,9 +1856,9 @@ static void ui_task(void *arg) {
     bool pwr_armed = false;  // ignore the press that powered the board on
     bool pwr_prev = false;
     bool touch_ready = false;
-    bool touch_latched = false;
-    uint8_t touch_down_count = 0;
+    bool touch_noisy = false;
     int64_t pwr_started = 0, pwr_down_since = 0;
+    int64_t touch_start_us = 0;
     float env = 300.0f, idle_phase = 0.0f;
     float face_mix = 0.0f;
     bool prev_mic_active = false;
@@ -1880,24 +1885,6 @@ static void ui_task(void *arg) {
         }
         pwr_prev = pwr;
 
-        // Touch: any tap while idle toggles the wake word. Poll every frame, ignore the
-        // first ~1.2 s after boot, and require two consecutive finger-down polls so a
-        // single glitchy read cannot flip the setting.
-        if (!touch_ready && now_p > 1200 * 1000LL) touch_ready = true;
-        if (touch_ready) {
-            const bool tp = touch_pressed();
-            if (tp) {
-                if (touch_down_count < 2) touch_down_count++;
-            } else {
-                touch_down_count = 0;
-                touch_latched = false;
-            }
-            if (touch_down_count >= 2 && !touch_latched) {
-                touch_latched = true;
-                if (!atomic_load(&s_talking)) wake_toggle("touch");
-            }
-        }
-
         // Snapshot the latest audio and measure it.
         const uint32_t w = atomic_load_explicit(&s_ring_w, memory_order_acquire);
         for (int i = 0; i < SCOPE_SAMPLES; i++) s_scope[i] = s_ring[(w - SCOPE_SAMPLES + i) & (SCOPE_SAMPLES * 2 - 1)];
@@ -1907,6 +1894,30 @@ static void ui_task(void *arg) {
             if (a > peak) peak = a;
             if (sign <= 0 && v > 120) { sign = 1; crossings++; }
             else if (sign >= 0 && v < -120) { sign = -1; crossings++; }
+        }
+        // Touch: toggle wake word only on release of a deliberate 350-1200 ms press
+        // while idle, and ignore contacts during/just after loud audio. Brief ghost
+        // touches (e.g. from placing the device down) and held/resting contact are ignored.
+        if (!touch_ready && now_p > 1200 * 1000LL) touch_ready = true;
+        if (touch_ready) {
+            const int64_t last_loud_us = atomic_load(&s_last_loud_us);
+            if (touch_start_us && now_p - last_loud_us < TOUCH_LOUD_GUARD_US) touch_noisy = true;
+            const bool tp = touch_pressed();
+            if (tp) {
+                if (!touch_start_us) {
+                    touch_start_us = now_p;
+                    touch_noisy = false;
+                }
+                if (now_p - last_loud_us < TOUCH_LOUD_GUARD_US) touch_noisy = true;
+            } else if (touch_start_us) {
+                const int64_t held_us = now_p - touch_start_us;
+                touch_start_us = 0;
+                if (!touch_noisy && held_us >= TOUCH_TOGGLE_MIN_US &&
+                    held_us <= TOUCH_TOGGLE_MAX_US && !atomic_load(&s_talking)) {
+                    wake_toggle("touch");
+                }
+                touch_noisy = false;
+            }
         }
         const int freq = (peak >= 160 && crossings >= 2) ? (crossings * (SAMPLE_RATE / 2) + SCOPE_SAMPLES / 2) / SCOPE_SAMPLES : 0;
         float db = 20.0f * log10f((float)(peak > 1 ? peak : 1) / 32768.0f);

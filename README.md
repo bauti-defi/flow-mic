@@ -248,7 +248,8 @@ hands-free mode (so Wispr Flow starts, pastes on the auto-stop) and the device c
 itself after ~1.5 s of silence. Detection runs locally while idle; a trigger only opens the mic
 when an authenticated receiver session exists (the session is re-checked before streaming).
 
-- **Toggle on/off:** tap the screen or short-press middle PWR while idle. The footer badge shows
+- **Toggle on/off:** press and hold the screen for ~0.4 s (toggle on release) or short-press
+  middle PWR while idle. The footer badge shows
   `HEY RICK ON` (inverse) or `HEY RICK OFF`; the choice persists in NVS. Default is ON
   (`FLOWMIC_WAKE_WORD_DEFAULT` in `menuconfig`); erasing NVS resets it to on. Boards that saved the
   temporary OFF default are switched on once by the `wake_default_v3` NVS migration; later toggles
@@ -268,8 +269,12 @@ when an authenticated receiver session exists (the session is re-checked before 
   `wake candidate rejected (... active N; reason)` for candidates that passed the model score but
   failed the activity, peak, or peer/session check. Button push-to-talk still works normally at
   any time.
-  The screen toggle needs a real touch (two consecutive finger-down polls; first 1.2 s after boot
-  ignored); a short middle-PWR press toggles immediately.
+  The screen toggle requires a deliberate 350–1200 ms press (toggle on release), ignores the first
+  1.2 s after boot, and ignores contacts during/just after loud audio. This replaces the old
+  two-poll "any tap" behavior after a live loud-transient test captured a ghost touch toggling
+  `HEY RICK` on (`wake word: enabled (touch)`), independently of wake detection; this is
+  consistent with the reported table set-down false toggle. A short middle-PWR press still toggles
+  immediately.
 - **Limitations (experimental):** the model is trained from synthetic macOS TTS voices plus
   augmentation. At the current 0.50 / N=1 operating point, `eval_ref.py` measures recall 102/102
   (1.0000), 227 false triggers over 928.3 s of synthetic negative streams (~880 false
@@ -281,8 +286,10 @@ when an authenticated receiver session exists (the session is re-checked before 
   produced 0.85 at peak 1744 (confirmed speech; the 10 s boot guard ignores it). With the 1500
   peak gate, 10 s boot guard, and activity-gated front end, a deliberate "hey rick" at 109 s
   logged score 0.71 / peak 3714 and opened hands-free (`6.7 s, 670 packets, 0 lost, peak -2.8
-  dBFS`); the 109 s idle before it had no false triggers. Touch toggle was verified live; the
-  PWR short-press toggle was not separately exercised. User-reported random false triggers at
+  dBFS`); the 109 s idle before it had no false triggers. The original two-poll touch toggle
+  was exercised live and captured a ghost touch toggling wake on during a loud transient, so the
+  touch path was hardened (see the toggle bullet); the new press-and-hold gesture and PWR
+  short-press toggle still need deliberate live confirmation. User-reported random false triggers at
   0.50 (including a set-down on a table) motivated the 150 ms activity gate. On held-out
   synthetic-TTS positives that gate preserves recall 102/102 at threshold 0.50, while continuous
   negative speech/noise still scores high (~880 false triggers/hour before the gate), so the gate
