@@ -2341,6 +2341,8 @@ static void epaper_ui_task(void *arg) {
     char last_sig[96] = {0};
     int64_t last_wave_us = 0;
     uint32_t refresh_count = 0;
+    bool rec_phase = false;
+    bool rec_was_talking = false;
     for (;;) {
         const int64_t now = esp_timer_get_time();
         const bool talking = atomic_load(&s_talking);
@@ -2357,12 +2359,16 @@ static void epaper_ui_task(void *arg) {
         snprintf(sig, sizeof sig, "%d%d%d%d%d%d", talking ? 1 : 0, ptt ? 1 : 0, hf ? 1 : 0,
                  wake_on ? 1 : 0, battery, linked ? 1 : 0);
         const bool wave_tick = talking && now - last_wave_us >= 700 * 1000LL;
+        const bool talking_started = talking && !rec_was_talking;
+        rec_was_talking = talking;
         if (strcmp(sig, last_sig) == 0 && !wave_tick) {
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
         snprintf(last_sig, sizeof last_sig, "%s", sig);
         last_wave_us = now;
+        if (talking_started) rec_phase = true;
+        else if (wave_tick) rec_phase = !rec_phase;
 
         epaper_clear();
         epaper_rect(3, 3, 197, 197, true);
@@ -2375,8 +2381,8 @@ static void epaper_ui_task(void *arg) {
 
         const char *state = talking ? (hf ? "HANDS-FREE" : "MIC OPEN") : (ptt ? "PTT" : "STANDBY");
         epaper_text(10, 40, state, 2, true);
-        // Coarse recording blink, toggled by the 700 ms waveform tick.
-        if (talking && (((now / (700 * 1000LL)) & 1) != 0)) {
+        // Coarse recording blink, toggled on each 700 ms waveform redraw.
+        if (talking && rec_phase) {
             epaper_text_right(190, 40, "REC", 2, true);
         }
 
