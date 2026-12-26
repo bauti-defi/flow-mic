@@ -145,15 +145,15 @@ cd firmware
 . ~/esp/esp-idf/export.sh
 # Touch-LCD (16MB):
 SDKCONFIG_DEFAULTS="sdkconfig.defaults;boards/touch_lcd.defaults" \
-  idf.py -B build/touch-lcd -DSDKCONFIG=build/touch-lcd/sdkconfig -DIDF_TARGET=esp32s3 build
-idf.py -B build/touch-lcd -DSDKCONFIG=build/touch-lcd/sdkconfig -p /dev/cu.usbmodemXXXX flash
+  idf.py -B build/touch-lcd -DSDKCONFIG="$PWD/build/touch-lcd/sdkconfig" -DIDF_TARGET=esp32s3 build
+idf.py -B build/touch-lcd -DSDKCONFIG="$PWD/build/touch-lcd/sdkconfig" -p /dev/cu.usbmodemXXXX flash
 # ePaper V2 (8MB):
 SDKCONFIG_DEFAULTS="sdkconfig.defaults;boards/epaper.defaults" \
-  idf.py -B build/epaper -DSDKCONFIG=build/epaper/sdkconfig -DIDF_TARGET=esp32s3 build
-idf.py -B build/epaper -DSDKCONFIG=build/epaper/sdkconfig -p /dev/cu.usbmodemXXXX flash
+  idf.py -B build/epaper -DSDKCONFIG="$PWD/build/epaper/sdkconfig" -DIDF_TARGET=esp32s3 build
+idf.py -B build/epaper -DSDKCONFIG="$PWD/build/epaper/sdkconfig" -p /dev/cu.usbmodemXXXX flash
 ```
 
-To watch the device log, run `idf.py -B build/<board> -DSDKCONFIG=build/<board>/sdkconfig -p /dev/cu.usbmodemXXXX monitor`
+To watch the device log, run `idf.py -B build/<board> -DSDKCONFIG="$PWD/build/<board>/sdkconfig" -p /dev/cu.usbmodemXXXX monitor`
 (Ctrl-] exits). Opening the serial port resets the board. Board selection is stored in the
 per-board sdkconfig; if you change `boards/*.defaults`, remove `firmware/build/<board>` so the
 defaults are applied again.

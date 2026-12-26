@@ -821,9 +821,11 @@ final class ReceiverHub: @unchecked Sendable {
             dictationKey.endNow()
         }
         for session in sessions { session.tick(now: now) }
-        // Device powered off / out of range: put the Mac's previous default input back.
-        if inputSwitchedToFlowMic && now.timeIntervalSince(lastHeard) > 8 {
-            restorePreviousInput()
+        // Device powered off / out of range: put the Mac's previous default input back and
+        // re-evaluate whether Flow Mic is already default when a device reconnects.
+        if now.timeIntervalSince(lastHeard) > 8 {
+            if inputSwitchedToFlowMic { restorePreviousInput() }
+            inputAlreadyFlowMic = false
         }
     }
 
