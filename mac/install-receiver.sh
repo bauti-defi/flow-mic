@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Builds the espmic receiver and installs it as a per-user LaunchAgent:
+# starts at login, restarts if it exits. Logs: ~/Library/Logs/espmic.log
+#
+#   ./install-receiver.sh             install or update
+#   ./install-receiver.sh --uninstall remove the agent and binary
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+label=com.espmic.receiver
+app_dir="$HOME/Library/Application Support/espmic"
+bin="$app_dir/espmic"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+log="$HOME/Library/Logs/espmic.log"
+domain="gui/$(id -u)"
+
+launchctl bootout "$domain/$label" 2>/dev/null || true
+
+if [ "${1:-}" = "--uninstall" ]; then
+    rm -f "$plist" "$bin"
+    rmdir "$app_dir" 2>/dev/null || true
+    echo "uninstalled $label"
+    exit 0
+fi
+
+mkdir -p "$here/build" "$app_dir" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+swiftc -O -swift-version 5 "$here/receiver/main.swift" -o "$here/build/espmic"
+install -m 0755 "$here/build/espmic" "$bin"
+
+cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$label</string>
+    <key>ProgramArguments</key><array><string>$bin</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>5</integer>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>StandardErrorPath</key><string>$log</string>
+    <key>StandardOutPath</key><string>$log</string>
+</dict>
+</plist>
+EOF
+plutil -lint "$plist" >/dev/null
+
+launchctl bootstrap "$domain" "$plist"
+echo "installed $label; logs: $log"
+echo "If prompted, allow espmic under System Settings > Privacy & Security > Accessibility (needed to press Fn for Wispr Flow)."

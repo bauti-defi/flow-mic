@@ -1,0 +1,32 @@
+dependencies:
+  espressif/esp_codec_dev:
+    component_hash: 4779f31a3ba3f9b38aee1afe6ccb9ba8f6108dc3a6e77d39d7d714e9a215371b
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.6.2
+  espressif/mdns:
+    component_hash: 29c9a54a0ac5bc47ef6bc6fad0e25562e93e4daba858a9742b7a8e3c3077503f
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.16.1
+  idf:
+    source:
+      type: idf
+    version: 5.5.7
+direct_dependencies:
+- espressif/esp_codec_dev
+- espressif/mdns
+- idf
+manifest_hash: 974bb9ea6ff3fb67b0d44d3604bcb01694d0ce9a7d4c47f96849d88033ce1f41
+target: esp32s3
+version: 2.0.0
