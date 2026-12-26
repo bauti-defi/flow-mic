@@ -20,14 +20,14 @@ For example: `python3 -m pip install numpy torch`.
 ## 1. Generate synthetic data (macOS)
 
 ```sh
-python3 tools/wakeword/gen_data.py --out /tmp/espmic-ww-data
+python3 tools/wakeword/gen_data.py --out /tmp/flowmic-ww-data
 ```
 
 - Writes 16 kHz mono 16-bit WAVs under `<out>/pos/` and `<out>/neg/` plus `<out>/manifest.json`
   (`kind`, `voice`, `rate`, `text`, `path`, `seconds`).
 - Uses `say --data-format=LEI16@16000` across `VOICES` and several speech rates. Positives are
   five `"hey rick"` variants; negatives mix `HARD_NEG` near-misses and `NEG_SENTENCES`.
-- Defaults: `--out /tmp/espmic-ww-data`, `--workers 8`.
+- Defaults: `--out /tmp/flowmic-ww-data`, `--workers 8`.
 - Re-running reuses existing WAVs larger than 1000 bytes. Missing voices or synth failures are
   skipped (only clips that succeed appear in the manifest and final counts).
 
@@ -37,7 +37,7 @@ explicitly as shown below (or move the generated directory).
 ## 2. Train, calibrate, and export the firmware header
 
 ```sh
-python3 tools/wakeword/train.py --data /tmp/espmic-ww-data
+python3 tools/wakeword/train.py --data /tmp/flowmic-ww-data
 ```
 
 - Defaults: `--steps 8000`, `--seed 1337`, `--pos-aug 7`, `--neg-aug 2`.
@@ -67,8 +67,8 @@ python3 tools/wakeword/train.py --data /tmp/espmic-ww-data
 Compile the host harness against the real detector and run it on a 16 kHz mono 16-bit WAV:
 
 ```sh
-cc -O2 -I firmware/main tools/wakeword/test_host.c firmware/main/wakeword.c -lm -o /tmp/espmic-ww-test
-/tmp/espmic-ww-test /path/to/16k-mono.wav
+cc -O2 -I firmware/main tools/wakeword/test_host.c firmware/main/wakeword.c -lm -o /tmp/flowmic-ww-test
+/tmp/flowmic-ww-test /path/to/16k-mono.wav
 ```
 
 `test_host` prints `frames=<n> max_score=<p>`. It feeds 160-sample (10 ms) chunks and calls
@@ -98,7 +98,8 @@ held-out validation split from `manifest.json`:
 python3 tools/wakeword/eval_ref.py --data /tmp/emq/ww/data
 ```
 
-Defaults come from the header and match the device: `WW_THRESHOLD` (0.97), `WW_TRIGGER_COUNT`
+Defaults come from the header and match the device; the metrics below were recorded at the earlier
+`WW_THRESHOLD` (0.97), `WW_TRIGGER_COUNT`
 (1), one inference every 5 frames / 50 ms (`--stride 5`), and a 1 s cooldown
 (`--cooldown-s 1.0`, 20 steps). `--header`, `--threshold`, `--trigger-count`, `--stride`,
 `--cooldown-s`, and `--seed` override the defaults.
@@ -119,8 +120,8 @@ Method (mirrors `train.py`'s validation protocol):
 - Hard negatives: the 72 individual held-out near-miss clips are padded like positives; reported
   as clips with ≥ 1 trigger.
 
-Measured on the shipped `firmware/main/wakeword_model.h` (model_v3 weights, 8893 params,
-`WW_THRESHOLD` 0.97 / `WW_TRIGGER_COUNT` 1) on 2026-12-26:
+Measured on the earlier `firmware/main/wakeword_model.h` operating point (model_v3 weights, 8893 params,
+`WW_THRESHOLD` 0.97 / `WW_TRIGGER_COUNT` 1) on 2026-12-26; shipped firmware now uses 0.50 / 1:
 
 | Metric | Result |
 |---|---|

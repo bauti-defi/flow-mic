@@ -1,4 +1,4 @@
-# ESP-Mic wire protocol v3 — mutually authenticated, pinned handshake
+# Flow Mic wire protocol v3 — mutually authenticated, pinned handshake
 
 v3 replaces v2. Goal: the computer only accepts the **paired device**, and the device only accepts
 the **paired computer**, even though the UDP port and mDNS name are visible on the LAN. The PSK still
@@ -17,25 +17,25 @@ adds no wire packet; when it triggers, the device opens a normal AUDIO talk sess
   `P256.Signing.PrivateKey.signature(for: transcript)`, normalized to low-S).
 - **Fingerprint**: `hex(SHA256(pub)[0..8])`, 16 lowercase hex characters (first 8 bytes).
 - **Device identity**: generated on first boot, private scalar 32 bytes stored in NVS namespace
-  `"espmic"` key `"dev_priv"` (never leaves the device). Public key derived on boot.
+  `"flowmic"` key `"dev_priv"` (never leaves the device). Public key derived on boot.
 - **Computer identity**: private scalar 32 bytes stored on the Mac at
-  `${ESPMIC_SECRETS_DIR:-$HOME/.config/espmic}/mac_key` (mode 0600); generated if absent.
+  `${FLOWMIC_SECRETS_DIR:-$HOME/.config/flowmic}/mac_key` (mode 0600); generated if absent.
 - **Pinning**:
-  - Device: NVS `"espmic"` key `"mac_pub"` (65 bytes) + `"mac_paired"` (u8 = 1). Absent/0 = unpaired.
-  - Mac: `${ESPMIC_SECRETS_DIR:-$HOME/.config/espmic}/device_pub` (65 bytes, mode 0600). Absent =
+  - Device: NVS `"flowmic"` key `"mac_pub"` (65 bytes) + `"mac_paired"` (u8 = 1). Absent/0 = unpaired.
+  - Mac: `${FLOWMIC_SECRETS_DIR:-$HOME/.config/flowmic}/device_pub` (65 bytes, mode 0600). Absent =
     not pinned yet (first pairing). Once written, only an ACK signed by this key is accepted.
 
 ## Handshake
 
 Session key remains `HKDF-SHA256(ikm=PSK(32), salt=client_nonce(16)||device_nonce(16),
-info="espmic v3 session")` → 32 bytes. `client_nonce` is 16 random bytes chosen once per receiver
+info="flowmic v3 session")` → 32 bytes. `client_nonce` is 16 random bytes chosen once per receiver
 process; `device_nonce` is 16 random bytes chosen once per device boot (after Wi-Fi/RNG init).
 
 ### 1. SUBSCRIBE / HELLO (Mac → device), 197 bytes, UDP port 47800
 
 | offset | size | field |
 |---|---|---|
-| 0 | 12 | header: `"EMIC"`, version=3, type=1 (SUBSCRIBE), flags=0, battery=0, seq(u32 LE) |
+| 0 | 12 | header: `"FMIC"`, version=3, type=1 (SUBSCRIBE), flags=0, battery=0, seq(u32 LE) |
 | 12 | 16 | client_nonce |
 | 28 | 65 | mac_pub |
 | 93 | 32 | `hmac_psk` = HMAC-SHA256(key=PSK, msg=`"ESPMSUB3" || header || client_nonce || mac_pub`) |
@@ -60,7 +60,7 @@ Device processing:
 
 | offset | size | field |
 |---|---|---|
-| 0 | 12 | header: `"EMIC"`, version=3, type=2 (ACK), flags, battery, seq = ACK seq (u32 LE) |
+| 0 | 12 | header: `"FMIC"`, version=3, type=2 (ACK), flags, battery, seq = ACK seq (u32 LE) |
 | 12 | 16 | client_nonce (echo) |
 | 28 | 16 | device_nonce |
 | 44 | 65 | dev_pub |
@@ -99,25 +99,42 @@ as above.
 
 | offset | size | field |
 |---|---|---|
-| 0 | 12 | header: `"EMIC"`, version=3, type=4 (ENTER), flags=0, battery, seq = enter seq (u32 LE) |
+| 0 | 12 | header: `"FMIC"`, version=3, type=4 (ENTER), flags=0, battery, seq = enter seq (u32 LE) |
 | 12 | 16 | GCM tag (AES-256-GCM, empty plaintext; key = session key; IV = `gcm_iv('A','E', seq)`; AAD = header) |
 
-Sent by the device when the right PLUS button is tapped while a peer and authenticated session are
-active (logs `enter sent`); it does not require an active talk stream. With no peer/session the
-device sends nothing (`enter ignored: no session`). The receiver requires exact length 28, a valid
-session key, a valid GCM tag, and a strictly newer enter seq (reset on a new `device_nonce`), then
-injects a Return key tap (keycode 36, no modifiers) into the focused app and logs `enter`; if a
-dictation session is still active, it logs `enter queued (dictation active)` and posts the Return
-once Fn is released plus `ESPMIC_ENTER_DELAY` (default 0.4 s). If Accessibility/PostEvent access
-is missing it logs `enter key: Accessibility permission missing` and injects nothing. Best-effort
-UDP: a lost packet is not retried.
+Sent by the device when the right PLUS button is tapped while **not** recording and a peer and
+authenticated session are active (logs `enter sent`); it does not require an active talk stream.
+With no peer/session the device sends nothing (`enter ignored: no session`). The receiver requires
+exact length 28, a valid session key, a valid GCM tag, and a strictly newer enter seq (reset on a
+new `device_nonce`), then injects a Return key tap (keycode 36, no modifiers) into the focused app
+and logs `enter`; if a dictation session is still active, it logs `enter queued (dictation active)`
+and posts the Return once Fn is released plus `FLOWMIC_ENTER_DELAY` (default 0.4 s). If
+Accessibility/PostEvent access is missing it logs `enter key: Accessibility permission missing`
+and injects nothing. Best-effort UDP: a lost packet is not retried.
+
+### 5. CANCEL (device → Mac), 28 bytes
+
+| offset | size | field |
+|---|---|---|
+| 0 | 12 | header: `"FMIC"`, version=3, type=5 (CANCEL), flags=0, battery, seq = cancel seq (u32 LE) |
+| 12 | 16 | GCM tag (AES-256-GCM, empty plaintext; key = session key; IV = `gcm_iv('A','C', seq)`; AAD = header) |
+
+Sent when the right PLUS button is tapped while the device is recording (hold-to-talk, latched
+hands-free, or a wake-word session). The device stops streaming immediately (the next audio packet
+carries `FLAG_END`; a held talk button is ignored until released) and logs `cancel sent` /
+`recording canceled (PLUS)`. The receiver requires exact length 28, a valid GCM tag, and a strictly
+newer cancel seq (reset on a new `device_nonce`), cancels any queued Return, and injects an Escape
+key tap (keycode 53, no modifiers) to cancel Wispr Flow's recording, then releases Fn / clears
+hands-free state (`cancel (Escape)`). Safety net: an ENTER packet that arrives while a talk is
+active is treated as cancel too. Missing Accessibility logs
+`cancel key: Accessibility permission missing` and injects nothing.
 
 ## Pairing reset
 
 If the computer key changes (new machine/key file) the device rejects it. Re-pair by erasing the
 device's NVS partition (e.g. `esptool.py --chip esp32s3 --port <port> erase_region 0x9000 0x6000`
 or `./scripts/flash-firmware.sh --erase` and reflash) and rebooting; delete `device_pub` (and
-`mac_key` if desired) under `~/.config/espmic` to pair anew. The README Troubleshooting and
+`mac_key` if desired) under `~/.config/flowmic` to pair anew. The README Troubleshooting and
 Security model sections document the same re-pairing flow.
 
 ## Tests required (host, temporary secrets dir)

@@ -1,4 +1,4 @@
-// ESP-Mic v3 device identity and ECDSA P-256 crypto helpers (see docs/protocol-v3.md).
+// Flow Mic v3 device identity and ECDSA P-256 crypto helpers (see docs/protocol-v3.md).
 //
 // Wire formats:
 //   pub: 65 bytes 0x04 || X(32) || Y(32) (uncompressed P-256 point).
@@ -7,7 +7,7 @@
 //        after the length byte (a raw DER signature may be 72 bytes, one too many).
 //   fp:  16 lowercase hex chars = hex(SHA256(pub)[0..8]).
 //
-// NVS namespace "espmic":
+// NVS namespace "flowmic":
 //   "dev_priv"   32-byte big-endian private scalar (generated + persisted on first boot)
 //   "mac_pub"    65-byte pinned computer public key
 //   "mac_paired" u8 == 1 when a computer is pinned; absent/0 = unpaired

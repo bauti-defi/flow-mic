@@ -1,4 +1,4 @@
-// ESP-Mic v3 device identity and ECDSA P-256 crypto helpers.
+// Flow Mic v3 device identity and ECDSA P-256 crypto helpers.
 // See identity.h and docs/protocol-v3.md for the wire formats and NVS layout.
 
 #include "identity.h"
@@ -17,7 +17,7 @@
 
 static const char *TAG = "identity";
 
-#define NVS_NS             "espmic"
+#define NVS_NS             "flowmic"
 #define NVS_KEY_DEV_PRIV   "dev_priv"
 #define NVS_KEY_MAC_PUB    "mac_pub"
 #define NVS_KEY_MAC_PAIRED "mac_paired"

@@ -5,7 +5,7 @@
 #define WW_FEAT_MEAN 11.6281571f
 #define WW_FEAT_STD 12.6224879f
 #define WW_Q_SCALE 40.0f
-#define WW_THRESHOLD 0.97f
+#define WW_THRESHOLD 0.50f
 #define WW_TRIGGER_COUNT 1
 #define WW_SR 16000
 #define WW_WIN 480

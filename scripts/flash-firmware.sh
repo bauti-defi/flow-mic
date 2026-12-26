@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Builds and flashes the ESP-Mic firmware.
+# Builds and flashes the Flow Mic firmware.
 #
 #   ./scripts/flash-firmware.sh [--erase] [SERIAL_PORT]
 #
-# - Prompts for Wi-Fi credentials (scripts/setup-wifi.sh) if they don't exist yet.
+# - Prompts for Wi-Fi credentials (scripts/setup-wifi.sh) if they are missing or after --erase.
 # - Loads ESP-IDF from $IDF_PATH or ~/esp/esp-idf if idf.py isn't already on PATH.
 # - Auto-detects the USB serial port when only one device is connected.
 # - --erase wipes the whole flash first (use on a new/wiped device or to clear pairing/NVS).
+# - Sends queued Wi-Fi credentials to the device over USB serial; the device stores them in NVS.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -26,9 +27,9 @@ for arg in "$@"; do
     esac
 done
 
-secrets="${ESPMIC_SECRETS_DIR:-$HOME/.config/espmic}"
-if [ ! -s "$secrets/wifi_secrets.h" ] || [ ! -s "$secrets/psk" ]; then
-    echo "Wi-Fi credentials / PSK missing in $secrets; running scripts/setup-wifi.sh"
+secrets="${FLOWMIC_SECRETS_DIR:-$HOME/.config/flowmic}"
+if [ ! -s "$secrets/wifi_secrets.h" ] || [ ! -s "$secrets/psk" ] || { [ "$erase" = 1 ] && [ ! -s "$secrets/wifi_networks" ]; }; then
+    echo "Wi-Fi provisioning / PSK missing in $secrets; running scripts/setup-wifi.sh"
     "$root/scripts/setup-wifi.sh"
 fi
 
@@ -69,8 +70,12 @@ fi
 idf.py -p "$port" flash
 echo
 echo "flashed $port"
+if [ -s "$secrets/wifi_networks" ]; then
+    "$root/scripts/provision-wifi.sh" "$port"
+fi
 if [ "$erase" = 1 ]; then
-    echo "flash was erased: NVS was wiped (device/receiver auto-pair on the next valid handshake; no button press)."
-    echo "To force re-pairing, also delete ~/.config/espmic/device_pub (update mac_key if the receiver's MAC changed)."
+    echo "flash was erased: NVS was wiped; Wi-Fi was re-provisioned above and is now remembered on the device."
+    echo "The device/receiver auto-pair on the next valid handshake (no button press)."
+    echo "To force re-pairing, also delete ~/.config/flowmic/device_pub (update mac_key if the receiver's MAC changed)."
 fi
 echo "logs: cd firmware && idf.py -p $port monitor   (Ctrl-] exits)"

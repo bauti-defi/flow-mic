@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Removes everything esp-mic installed on this Mac: the receiver login agent and
-# binary, the "Waveshare Mic" virtual driver, the Wi-Fi/PSK secrets file, and
+# Removes everything Flow Mic installed on this Mac: the receiver login agent and
+# binary, the "Flow Mic" virtual driver, the Wi-Fi/PSK secrets file, and
 # local build output. The firmware on the device is untouched.
 #
 #   ./scripts/uninstall.sh                 remove everything (asks for an admin password for the driver)
-#   ./scripts/uninstall.sh --keep-secrets  keep ~/.config/espmic
+#   ./scripts/uninstall.sh --keep-secrets  keep ~/.config/flowmic
 set -euo pipefail
 
 keep_secrets=0
@@ -17,19 +17,20 @@ for arg in "$@"; do
 done
 
 domain="gui/$(id -u)"
-label=com.espmic.receiver
+label=com.flowmic.receiver
 
 # 1. Receiver login agent, binary, log
 launchctl bootout "$domain/$label" 2>/dev/null || true
 rm -f "$HOME/Library/LaunchAgents/$label.plist"
-rm -f "$HOME/Library/Logs/espmic.log"
-rm -f "$HOME/Library/Application Support/espmic/espmic"
-rm -rf "$HOME/Library/Application Support/espmic/signing"
-rmdir "$HOME/Library/Application Support/espmic" 2>/dev/null || true
+rm -f "$HOME/Library/Logs/flowmic.log"
+rm -f "$HOME/Library/Application Support/flowmic/flowmic"
+rm -f "$HOME/Library/Application Support/flowmic/flowmic-receiver"
+rm -rf "$HOME/Library/Application Support/flowmic/signing"
+rmdir "$HOME/Library/Application Support/flowmic" 2>/dev/null || true
 echo "removed receiver ($label)"
 
 # 2. Virtual audio driver (HAL plug-in); restarts Core Audio
-driver="/Library/Audio/Plug-Ins/HAL/EspMic.driver"
+driver="/Library/Audio/Plug-Ins/HAL/FlowMic.driver"
 if [ -e "$driver" ]; then
     osascript -e "do shell script \"rm -rf '$driver' && killall coreaudiod\" with administrator privileges"
     echo "removed virtual audio driver"
@@ -39,7 +40,7 @@ fi
 
 # 3. Secrets (Wi-Fi credentials + PSK / PSK file)
 if [ "$keep_secrets" = 0 ]; then
-    rm -rf "${ESPMIC_SECRETS_DIR:-$HOME/.config/espmic}"
+    rm -rf "${FLOWMIC_SECRETS_DIR:-$HOME/.config/flowmic}"
     echo "removed secrets"
 else
     echo "kept secrets"
@@ -51,5 +52,5 @@ rm -rf "$repo/mac/build" "$repo/mac/driver/build"
 
 echo
 echo "Done. The firmware on the device was not changed."
-echo "macOS may still list espmic under System Settings > Privacy & Security > Accessibility;"
+echo "macOS may still list flowmic under System Settings > Privacy & Security > Accessibility;"
 echo "select it and press the minus button to remove that stale permission."

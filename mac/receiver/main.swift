@@ -1,6 +1,6 @@
-// espmic receiver: subscribes to the Waveshare device over UDP and plays its
-// push-to-talk audio into the hidden "Waveshare Mic Feed" output, which the
-// EspMic driver loops back as the "Waveshare Mic" input device.
+// flowmic receiver: subscribes to the Waveshare device over UDP and plays its
+// push-to-talk audio into the hidden "Flow Mic Feed" output, which the
+// FlowMic driver loops back as the "Flow Mic" input device.
 //
 // Apple frameworks only. Packet format must match firmware/main/main.c.
 
@@ -13,12 +13,12 @@ import Foundation
 import Network
 import os
 
-let feedDeviceUID = "EspMic_2_UID"
-let deviceHost = ProcessInfo.processInfo.environment["ESPMIC_HOST"] ?? "espmic.local"
+let feedDeviceUID = "FlowMic_2_UID"
+let deviceHost = ProcessInfo.processInfo.environment["FLOWMIC_HOST"] ?? "flowmic.local"
 let devicePort: UInt16 = 47800
 let sampleRate = 48000.0
 
-enum PacketType: UInt8 { case subscribe = 1, ack = 2, audio = 3, enter = 4 }
+enum PacketType: UInt8 { case subscribe = 1, ack = 2, audio = 3, enter = 4, cancel = 5 }
 let flagStart: UInt8 = 1 << 0
 let flagEnd: UInt8 = 1 << 1
 let flagCharging: UInt8 = 1 << 2
@@ -41,13 +41,14 @@ let ackAADSize = ackPacketSize - 16  // 181
 let audioPlainSize = 960
 let audioPacketSize = 12 + audioPlainSize + 16
 let enterPacketSize = 12 + 16  // header || GCM tag over empty plaintext
-let sessionInfo = Data("espmic v3 session".utf8)
+let cancelPacketSize = 12 + 16  // header || GCM tag over empty plaintext
+let sessionInfo = Data("flowmic v3 session".utf8)
 
-let secretsDir = ProcessInfo.processInfo.environment["ESPMIC_SECRETS_DIR"] ?? (NSHomeDirectory() + "/.config/espmic")
+let secretsDir = ProcessInfo.processInfo.environment["FLOWMIC_SECRETS_DIR"] ?? (NSHomeDirectory() + "/.config/flowmic")
 
-/// The 32-byte pre-shared key: ESPMIC_PSK=<64 hex> or $ESPMIC_SECRETS_DIR/psk.
+/// The 32-byte pre-shared key: FLOWMIC_PSK=<64 hex> or $FLOWMIC_SECRETS_DIR/psk.
 func loadPSK() -> Data? {
-    var hex = ProcessInfo.processInfo.environment["ESPMIC_PSK"]
+    var hex = ProcessInfo.processInfo.environment["FLOWMIC_PSK"]
     if hex == nil {
         hex = try? String(contentsOfFile: secretsDir + "/psk", encoding: .utf8)
     }
@@ -187,7 +188,7 @@ func writeSecretFile(_ path: String, _ data: Data) -> Bool {
     return true
 }
 
-/// Loads `$ESPMIC_SECRETS_DIR/mac_key` (raw 32-byte P-256 scalar) or generates a new key
+/// Loads `$FLOWMIC_SECRETS_DIR/mac_key` (raw 32-byte P-256 scalar) or generates a new key
 /// (mode 0600). Returns nil after logging a fatal error if the file is malformed.
 func loadOrCreateMacKey() -> P256.Signing.PrivateKey? {
     let path = secretsDir + "/mac_key"
@@ -217,7 +218,7 @@ func loadOrCreateMacKey() -> P256.Signing.PrivateKey? {
     return nil
 }
 
-/// Loads the pinned device public key (`$ESPMIC_SECRETS_DIR/device_pub`, 65 bytes). Absent means
+/// Loads the pinned device public key (`$FLOWMIC_SECRETS_DIR/device_pub`, 65 bytes). Absent means
 /// not pinned yet (first pairing). Malformed pin is fatal so we never silently re-pair.
 func loadPinnedDevicePub() -> Data? {
     let path = secretsDir + "/device_pub"
@@ -406,14 +407,16 @@ func startOutput(device: AudioDeviceID, jitter: JitterBuffer) -> AudioUnit {
 /// Wispr Flow: hold Fn = dictate while held; double-tap Fn = hands-free until Fn is tapped again.
 ///   device hold          -> Fn held, released once the buffered audio has played out
 ///   device double-click  -> Fn double-tap (hands-free); device stop click -> Fn tap
-/// Fn is virtual key 63. ESPMIC_PTT_KEY=none disables it. Posting events needs
+///   PLUS while recording -> Escape cancels the dictation, then release Fn / hands-free
+/// Fn is virtual key 63, Return is 36, Escape is 53. FLOWMIC_PTT_KEY=none disables Fn. Posting events needs
 /// Accessibility permission for the process (or the app that launched it).
 /// All methods run on the receiver queue.
 final class DictationKey {
     static let fnKeyCode: CGKeyCode = 63
     static let returnKeyCode: CGKeyCode = 36
+    static let escapeKeyCode: CGKeyCode = 53
     static let tapGap: TimeInterval = 0.04
-    let enabled = ProcessInfo.processInfo.environment["ESPMIC_PTT_KEY"]?.lowercased() != "none"
+    let enabled = ProcessInfo.processInfo.environment["FLOWMIC_PTT_KEY"]?.lowercased() != "none"
     private let queue: DispatchQueue
     private(set) var isDown = false
     private(set) var handsFree = false
@@ -448,6 +451,36 @@ final class DictationKey {
         up.flags = []
         down.post(tap: .cghidEventTap)
         queue.asyncAfter(deadline: .now() + Self.tapGap) { up.post(tap: .cghidEventTap) }
+    }
+
+    /// Recording was canceled by the device's right PLUS button: tap Escape (as if clicking
+    /// Escape on the computer) while Wispr Flow is still recording, then release Fn / hands-free.
+    func tapEscape() {
+        guard CGPreflightPostEventAccess() else {
+            log("cancel key: Accessibility permission missing")
+            _ = CGRequestPostEventAccess()
+            return
+        }
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: Self.escapeKeyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: Self.escapeKeyCode, keyDown: false) else {
+            log("cancel key: could not create event")
+            return
+        }
+        down.flags = []  // do not inherit a held Fn modifier
+        up.flags = []
+        down.post(tap: .cghidEventTap)
+        queue.asyncAfter(deadline: .now() + Self.tapGap) { up.post(tap: .cghidEventTap) }
+    }
+
+    func cancelNow() {
+        generation += 1
+        tapEscape()
+        if handsFree {
+            handsFree = false
+        } else if isDown {
+            post(down: false)
+        }
     }
 
     /// Talk started: hold Fn.
@@ -508,7 +541,7 @@ final class DictationKey {
 // MARK: - Network
 
 final class Receiver: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "espmic.net")
+    private let queue = DispatchQueue(label: "flowmic.net")
     private let jitter: JitterBuffer
     private let dictationKey: DictationKey
     private let psk: Data
@@ -539,14 +572,15 @@ final class Receiver: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
 
     // Bounds the receiver enforces on an untrusted device (env-overridable for tests).
-    let holdCap: TimeInterval = Double(ProcessInfo.processInfo.environment["ESPMIC_HOLD_CAP_S"] ?? "") ?? 120
-    let handsFreeCap: TimeInterval = Double(ProcessInfo.processInfo.environment["ESPMIC_HANDSFREE_CAP_S"] ?? "") ?? 600
-    let startLimit: Int = Int(ProcessInfo.processInfo.environment["ESPMIC_START_LIMIT"] ?? "") ?? 20
+    let holdCap: TimeInterval = Double(ProcessInfo.processInfo.environment["FLOWMIC_HOLD_CAP_S"] ?? "") ?? 120
+    let handsFreeCap: TimeInterval = Double(ProcessInfo.processInfo.environment["FLOWMIC_HANDSFREE_CAP_S"] ?? "") ?? 600
+    let startLimit: Int = Int(ProcessInfo.processInfo.environment["FLOWMIC_START_LIMIT"] ?? "") ?? 20
     // Wispr Flow pastes shortly after the Fn key is released; defer Return when a
     // talk session is still active so the submit doesn't land before the paste.
-    let enterDelay: TimeInterval = max(0, Double(ProcessInfo.processInfo.environment["ESPMIC_ENTER_DELAY"] ?? "") ?? 0.4)
+    let enterDelay: TimeInterval = max(0, Double(ProcessInfo.processInfo.environment["FLOWMIC_ENTER_DELAY"] ?? "") ?? 0.4)
     private var returnQueued = false
     private var talkActive = false
+    private var lastCancelSeq: UInt32? = nil
     private var holdStarted = Date.distantPast
     private var handsFreeStarted = Date.distantPast
     private var holdCapped = false
@@ -614,7 +648,7 @@ final class Receiver: @unchecked Sendable {
             log("dropped \(replayDrops) replayed/out-of-order audio packet(s)")
             replayDrops = 0
         }
-        // Re-resolve espmic.local if the device went quiet (reboot, new DHCP lease).
+        // Re-resolve flowmic.local if the device went quiet (reboot, new DHCP lease).
         if connection == nil || (now.timeIntervalSince(lastHeard) > 5 && now.timeIntervalSince(connectionStarted) > 5) {
             if connection != nil { log("device silent for 5s; re-resolving \(deviceHost)") }
             connect()
@@ -685,7 +719,7 @@ final class Receiver: @unchecked Sendable {
         guard let connection, connection.state == .ready else { return }  // queued sends would just be cancelled
         let seq = subscribeSeq
         subscribeSeq &+= 1
-        var header = Data("EMIC".utf8)
+        var header = Data("FMIC".utf8)
         header.append(contentsOf: [protoVersion, PacketType.subscribe.rawValue, 0, 0])
         withUnsafeBytes(of: seq.littleEndian) { header.append(contentsOf: $0) }
         // hmac_psk = HMAC-SHA256(PSK, "ESPMSUB3" || header || client_nonce || mac_pub)
@@ -742,7 +776,7 @@ final class Receiver: @unchecked Sendable {
 
     private func handle(_ data: Data) {
         let base = data.startIndex
-        guard data.count >= headerSize, data.prefix(4) == Data("EMIC".utf8),
+        guard data.count >= headerSize, data.prefix(4) == Data("FMIC".utf8),
               data[base + 4] == protoVersion,
               let type = PacketType(rawValue: data[base + 5]) else { return }
         let flags = data[base + 6]
@@ -822,6 +856,8 @@ final class Receiver: @unchecked Sendable {
                 // talk belongs to the previous session.
                 lastAudioSeq = nil
                 lastEnterSeq = nil
+                lastCancelSeq = nil
+                returnQueued = false
                 if talkActive || dictationKey.isActive {
                     dictationKey.endNow()
                     talkActive = false
@@ -934,13 +970,49 @@ final class Receiver: @unchecked Sendable {
             }
             lastEnterSeq = seq
             noteHeard()
-            if dictationKey.isActive {
+            if talkActive {
+                // Safety net for an ENTER that raced with a recording: PLUS while recording cancels.
+                log("enter during recording -> cancel")
+                returnQueued = false
+                talkActive = false
+                holdCapped = false
+                handsFreeCapped = false
+                talkRejected = false
+                dictationKey.cancelNow()
+            } else if dictationKey.isActive {
                 log("enter queued (dictation active)")
                 queueEnterReturn()
             } else {
                 dictationKey.tapReturn()
                 log("enter")
             }
+        case .cancel:
+            guard data.count == cancelPacketSize, let key = sessionKey else {
+                rejectedPackets += 1
+                return
+            }
+            let tag = Data(data[(base + 12)..<(base + 28)])
+            guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "C"), seq)),
+                  let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
+                  (try? AES.GCM.open(box, using: key, authenticating: header)) != nil else {
+                rejectedPackets += 1
+                return
+            }
+            if let last = lastCancelSeq {
+                guard seqNewer(seq, than: last) else {
+                    replayDrops += 1
+                    return
+                }
+            }
+            lastCancelSeq = seq
+            noteHeard()
+            returnQueued = false
+            talkActive = false
+            holdCapped = false
+            handsFreeCapped = false
+            talkRejected = false
+            dictationKey.cancelNow()
+            log("cancel (Escape)")
         case .subscribe:
             break
         }
@@ -988,5 +1060,5 @@ for sig in [SIGINT, SIGTERM] {
     source.resume()
     signalSources.append(source)
 }
-log("espmic receiver running; subscribing to \(deviceHost):\(devicePort) (protocol v3, mutually authenticated); dictation key \(receiver.dictationKeyEnabled ? "Fn" : "off")")
+log("flowmic receiver running; subscribing to \(deviceHost):\(devicePort) (protocol v3, mutually authenticated); dictation key \(receiver.dictationKeyEnabled ? "Fn" : "off")")
 dispatchMain()

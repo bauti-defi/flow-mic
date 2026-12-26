@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# Builds the espmic receiver and installs it as a per-user LaunchAgent:
-# starts at login, restarts if it exits. Logs: ~/Library/Logs/espmic.log
+# Builds the flowmic receiver and installs it as a per-user LaunchAgent:
+# starts at login, restarts if it exits. Logs: ~/Library/Logs/flowmic.log
 #
 #   ./install-receiver.sh             install or update
 #   ./install-receiver.sh --uninstall remove the agent and binary
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-label=com.espmic.receiver
-app_dir="$HOME/Library/Application Support/espmic"
-bin="$app_dir/espmic"
+label=com.flowmic.receiver
+app_dir="$HOME/Library/Application Support/flowmic"
+bin="$app_dir/flowmic-receiver"
 sign_dir="$app_dir/signing"
 sign_keychain="$sign_dir/identity.keychain-db"
 sign_password_file="$sign_dir/keychain-password"
-sign_cert_name="espmic Local Signing"
-sign_identifier="com.espmic.receiver"
+sign_cert_name="Flow Mic Local Signing"
+sign_identifier="com.flowmic.receiver"
 sign_available=0
 sign_identity=""
 sign_keychain_password=""
 plist="$HOME/Library/LaunchAgents/$label.plist"
-log="$HOME/Library/Logs/espmic.log"
+log="$HOME/Library/Logs/flowmic.log"
 domain="gui/$(id -u)"
 
 # Creates the persistent self-signed code-signing identity used to give every
@@ -39,7 +39,7 @@ distinguished_name = dn
 prompt = no
 x509_extensions = v3_codesign
 [dn]
-CN = espmic Local Signing
+CN = Flow Mic Local Signing
 [v3_codesign]
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
@@ -146,7 +146,7 @@ cdhash_of() {
 
 if [ "${1:-}" = "--uninstall" ]; then
     launchctl bootout "$domain/$label" 2>/dev/null || true
-    rm -f "$plist" "$bin"
+    rm -f "$plist" "$bin" "$app_dir/flowmic"
     rm -rf "$sign_dir"
     rmdir "$app_dir" 2>/dev/null || true
     rm -f "$log"
@@ -155,35 +155,35 @@ if [ "${1:-}" = "--uninstall" ]; then
 fi
 
 mkdir -p "$here/build" "$app_dir" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
-swiftc -O -swift-version 5 "$here/receiver/main.swift" -o "$here/build/espmic"
+swiftc -O -swift-version 5 "$here/receiver/main.swift" -o "$here/build/flowmic"
 prepare_signing_identity
 
 # Optional environment passed to the LaunchAgent:
-#   ESPMIC_HOST=[redacted-ip] ./install-receiver.sh   (skip mDNS; useful across subnets)
-#   ESPMIC_PTT_KEY=none                              (disable Fn dictation key)
-#   ESPMIC_ENTER_DELAY=0.4                           (seconds to wait before Return)
+#   FLOWMIC_HOST=192.168.1.50 ./install-receiver.sh   (skip mDNS; useful across subnets)
+#   FLOWMIC_PTT_KEY=none                              (disable Fn dictation key)
+#   FLOWMIC_ENTER_DELAY=0.4                           (seconds to wait before Return)
 env_entries=""
 add_env() {
     env_entries+="        <key>$1</key><string>$2</string>
 "
 }
-if [ -n "${ESPMIC_HOST:-}" ]; then
-    case "$ESPMIC_HOST" in
-        *[!A-Za-z0-9.:_-]*) echo "ESPMIC_HOST contains unsupported characters" >&2; exit 2 ;;
+if [ -n "${FLOWMIC_HOST:-}" ]; then
+    case "$FLOWMIC_HOST" in
+        *[!A-Za-z0-9.:_-]*) echo "FLOWMIC_HOST contains unsupported characters" >&2; exit 2 ;;
     esac
-    add_env ESPMIC_HOST "$ESPMIC_HOST"
+    add_env FLOWMIC_HOST "$FLOWMIC_HOST"
 fi
-if [ -n "${ESPMIC_PTT_KEY:-}" ]; then
-    case "$ESPMIC_PTT_KEY" in
-        *[!A-Za-z0-9_-]*) echo "ESPMIC_PTT_KEY contains unsupported characters" >&2; exit 2 ;;
+if [ -n "${FLOWMIC_PTT_KEY:-}" ]; then
+    case "$FLOWMIC_PTT_KEY" in
+        *[!A-Za-z0-9_-]*) echo "FLOWMIC_PTT_KEY contains unsupported characters" >&2; exit 2 ;;
     esac
-    add_env ESPMIC_PTT_KEY "$ESPMIC_PTT_KEY"
+    add_env FLOWMIC_PTT_KEY "$FLOWMIC_PTT_KEY"
 fi
-if [ -n "${ESPMIC_ENTER_DELAY:-}" ]; then
-    case "$ESPMIC_ENTER_DELAY" in
-        *[!0-9.]*) echo "ESPMIC_ENTER_DELAY must be a number of seconds" >&2; exit 2 ;;
+if [ -n "${FLOWMIC_ENTER_DELAY:-}" ]; then
+    case "$FLOWMIC_ENTER_DELAY" in
+        *[!0-9.]*) echo "FLOWMIC_ENTER_DELAY must be a number of seconds" >&2; exit 2 ;;
     esac
-    add_env ESPMIC_ENTER_DELAY "$ESPMIC_ENTER_DELAY"
+    add_env FLOWMIC_ENTER_DELAY "$FLOWMIC_ENTER_DELAY"
 fi
 env_block=""
 if [ -n "$env_entries" ]; then
@@ -216,10 +216,10 @@ plutil -lint "$new_plist" >/dev/null
 
 # Sign the build with the persistent local identity when available so the designated
 # requirement (and thus the TCC Accessibility/PostEvent grant) stays stable across rebuilds.
-candidate="$here/build/espmic"
+candidate="$here/build/flowmic"
 if [ "$sign_available" = 1 ]; then
-    candidate="$work_dir/espmic"
-    if ! sign_binary "$here/build/espmic" "$candidate"; then
+    candidate="$work_dir/flowmic"
+    if ! sign_binary "$here/build/flowmic" "$candidate"; then
         echo "error: could not sign the receiver with the local identity; leaving $bin unchanged" >&2
         exit 1
     fi
@@ -245,7 +245,7 @@ if [ "$had_bin" = 1 ]; then
             cdhash\ H*)
                 # Pre-existing ad-hoc (linker-signed) binary: compare the raw build byte for
                 # byte so an unchanged checkout leaves that binary and its TCC grant alone.
-                if cmp -s "$here/build/espmic" "$bin"; then
+                if cmp -s "$here/build/flowmic" "$bin"; then
                     binary_unchanged=1
                 fi
                 ;;
@@ -289,6 +289,7 @@ mv "$new_plist" "$plist"
 chmod 644 "$plist"
 
 start_agent
+rm -f "$app_dir/flowmic"
 echo "installed $label; logs: $log"
 if [ "$replaced" = 1 ]; then
     if [ "$permission_reset" = 1 ]; then
@@ -296,9 +297,9 @@ if [ "$replaced" = 1 ]; then
         echo "Re-grant it once:"
         echo "  1. Open System Settings > Privacy & Security > Accessibility:"
         echo "     open \"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility\""
-        echo "  2. Select espmic and press minus (Remove)."
+        echo "  2. Select old flowmic entries and press minus (Remove)."
         echo "  3. Run: launchctl kickstart -k gui/$(id -u)/$label"
-        echo "  4. When espmic reappears in the list, toggle it on."
+        echo "  4. When flowmic-receiver appears in the list, toggle it on."
         if [ "$sign_available" = 1 ]; then
             echo "This build is signed with the persistent local identity in $sign_dir, so later rebuilds keep the grant."
         else
@@ -306,7 +307,7 @@ if [ "$replaced" = 1 ]; then
         fi
     else
         echo "Receiver rebuilt with the same local signing identity; macOS normally keeps the Accessibility/PostEvent grant."
-        echo "If Fn or Return stop working, remove espmic in System Settings > Privacy & Security > Accessibility,"
+        echo "If Fn or Return stop working, remove old flowmic entries in System Settings > Privacy & Security > Accessibility,"
         echo "restart the receiver, then toggle it on:"
         echo "  open \"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility\""
         echo "  launchctl kickstart -k gui/$(id -u)/$label"
@@ -316,7 +317,7 @@ if [ "$replaced" = 0 ]; then
     if [ "$had_bin" = 1 ]; then
         echo "LaunchAgent updated; keeping installed binary and its permissions"
     else
-        echo "First run: allow espmic under System Settings > Privacy & Security > Accessibility (needed to press Fn for Wispr Flow and Return for PLUS). If it isn't listed, click + and pick $bin."
+        echo "First run: allow flowmic-receiver under System Settings > Privacy & Security > Accessibility (needed to press Fn for Wispr Flow and Return for PLUS). If it isn't listed, click + and pick $bin."
         if [ "$sign_available" = 1 ]; then
             echo "Signed with the persistent local identity in $sign_dir; later rebuilds keep this permission."
         fi

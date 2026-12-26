@@ -1,9 +1,9 @@
-// esp-mic: push-to-talk wireless microphone for a Mac.
+// flow-mic: push-to-talk wireless microphone for a Mac.
 // Board: Waveshare ESP32-S3-Touch-LCD-1.54.
 //
 // While +/KEY or BOOT/- is held, the two-mic ES7210 array is mixed to mono
 // 48 kHz s16le and streamed over UDP to the Mac that most recently sent a
-// SUBSCRIBE packet. The Mac finds the device as espmic.local (mDNS) and
+// SUBSCRIBE packet. The Mac finds the device as flowmic.local (mDNS) and
 // initiates the flow, so the Mac's "block all incoming" firewall still
 // admits the replies.
 
@@ -47,34 +47,34 @@
 #include "identity.h"
 #include "wakeword.h"
 #include "wakeword_model.h"
-#include "wifi_secrets.h"  // WIFI_SSID / WIFI_PASS / ESPMIC_PSK, outside the repo
+#include "wifi_secrets.h"  // FLOWMIC_PSK, outside the repo (Wi-Fi is provisioned at runtime)
 
-static const char *TAG = "espmic";
+static const char *TAG = "flowmic";
 
 // ---- Board pins ----
 // Defaults match the Waveshare ESP32-S3-Touch-LCD-1.54; change them with
-// `idf.py menuconfig` -> "ESP-Mic board configuration" (main/Kconfig.projbuild).
-#define PIN_POWER_LATCH ((gpio_num_t)CONFIG_ESPMIC_PIN_POWER_LATCH)  // high keeps battery power on
-#define PIN_BAT_ADC     ((gpio_num_t)CONFIG_ESPMIC_PIN_BAT_ADC)      // battery voltage / 3
-#define PIN_CHARGING    ((gpio_num_t)CONFIG_ESPMIC_PIN_CHARGING)     // low while charging
-#define PIN_BTN_PWR     ((gpio_num_t)CONFIG_ESPMIC_PIN_BTN_PWR)    // middle: power / wake toggle
-#define PIN_BTN_TALK    ((gpio_num_t)CONFIG_ESPMIC_PIN_BTN_TALK)   // left BOOT: push-to-talk
-#define PIN_BTN_ENTER   ((gpio_num_t)CONFIG_ESPMIC_PIN_BTN_ENTER)  // right PLUS: submit (Enter)
-#define PIN_I2C_SDA     ((gpio_num_t)CONFIG_ESPMIC_PIN_I2C_SDA)
-#define PIN_I2C_SCL     ((gpio_num_t)CONFIG_ESPMIC_PIN_I2C_SCL)
-#define PIN_I2S_MCLK    ((gpio_num_t)CONFIG_ESPMIC_PIN_I2S_MCLK)
-#define PIN_I2S_BCLK    ((gpio_num_t)CONFIG_ESPMIC_PIN_I2S_BCLK)
-#define PIN_I2S_WS      ((gpio_num_t)CONFIG_ESPMIC_PIN_I2S_WS)
-#define PIN_I2S_DIN     ((gpio_num_t)CONFIG_ESPMIC_PIN_I2S_DIN)
-#define PIN_SPK_PA      ((gpio_num_t)CONFIG_ESPMIC_PIN_SPK_PA)
-#define PIN_LCD_CS      ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_CS)
-#define PIN_LCD_MOSI    ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_MOSI)
-#define PIN_LCD_CLK     ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_CLK)
-#define PIN_LCD_DC      ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_DC)
-#define PIN_LCD_RST     ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_RST)
-#define PIN_LCD_BL      ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_BL)
-#define PIN_TP_RST      ((gpio_num_t)CONFIG_ESPMIC_PIN_TP_RST)
-#define BAT_ADC_CHANNEL ((adc_channel_t)CONFIG_ESPMIC_BAT_ADC_CHANNEL)
+// `idf.py menuconfig` -> "Flow Mic board configuration" (main/Kconfig.projbuild).
+#define PIN_POWER_LATCH ((gpio_num_t)CONFIG_FLOWMIC_PIN_POWER_LATCH)  // high keeps battery power on
+#define PIN_BAT_ADC     ((gpio_num_t)CONFIG_FLOWMIC_PIN_BAT_ADC)      // battery voltage / 3
+#define PIN_CHARGING    ((gpio_num_t)CONFIG_FLOWMIC_PIN_CHARGING)     // low while charging
+#define PIN_BTN_PWR     ((gpio_num_t)CONFIG_FLOWMIC_PIN_BTN_PWR)    // middle: power / wake toggle
+#define PIN_BTN_TALK    ((gpio_num_t)CONFIG_FLOWMIC_PIN_BTN_TALK)   // left BOOT: push-to-talk
+#define PIN_BTN_ENTER   ((gpio_num_t)CONFIG_FLOWMIC_PIN_BTN_ENTER)  // right PLUS: submit (Enter)
+#define PIN_I2C_SDA     ((gpio_num_t)CONFIG_FLOWMIC_PIN_I2C_SDA)
+#define PIN_I2C_SCL     ((gpio_num_t)CONFIG_FLOWMIC_PIN_I2C_SCL)
+#define PIN_I2S_MCLK    ((gpio_num_t)CONFIG_FLOWMIC_PIN_I2S_MCLK)
+#define PIN_I2S_BCLK    ((gpio_num_t)CONFIG_FLOWMIC_PIN_I2S_BCLK)
+#define PIN_I2S_WS      ((gpio_num_t)CONFIG_FLOWMIC_PIN_I2S_WS)
+#define PIN_I2S_DIN     ((gpio_num_t)CONFIG_FLOWMIC_PIN_I2S_DIN)
+#define PIN_SPK_PA      ((gpio_num_t)CONFIG_FLOWMIC_PIN_SPK_PA)
+#define PIN_LCD_CS      ((gpio_num_t)CONFIG_FLOWMIC_PIN_LCD_CS)
+#define PIN_LCD_MOSI    ((gpio_num_t)CONFIG_FLOWMIC_PIN_LCD_MOSI)
+#define PIN_LCD_CLK     ((gpio_num_t)CONFIG_FLOWMIC_PIN_LCD_CLK)
+#define PIN_LCD_DC      ((gpio_num_t)CONFIG_FLOWMIC_PIN_LCD_DC)
+#define PIN_LCD_RST     ((gpio_num_t)CONFIG_FLOWMIC_PIN_LCD_RST)
+#define PIN_LCD_BL      ((gpio_num_t)CONFIG_FLOWMIC_PIN_LCD_BL)
+#define PIN_TP_RST      ((gpio_num_t)CONFIG_FLOWMIC_PIN_TP_RST)
+#define BAT_ADC_CHANNEL ((adc_channel_t)CONFIG_FLOWMIC_BAT_ADC_CHANNEL)
 #define TOUCH_I2C_ADDR  0x15  // CST816S capacitive touch controller
 
 // ---- Audio / protocol ----
@@ -92,6 +92,11 @@ static const char *TAG = "espmic";
 #define PWR_HOLD_OFF_US  (3 * 1000 * 1000LL)
 // Wake-word session ("hey rick"): hands-free stream that stops itself when speech ends.
 #define WAKE_SPEECH_PEAK   700                 // |sample| considered speech activity
+#define WAKE_MIN_PEAK      1500                // reject near-silence hits; accept confirmed soft speech
+#define WAKE_ACTIVITY_PEAK 1500                // only run wake front end above ambient noise
+#define WAKE_HOLD_US       (600 * 1000LL)      // keep streaming ~0.6 s after loud audio
+#define WAKE_PRE_N         8192                // 512 ms pre-roll at 16 kHz (power of two)
+#define WAKE_BOOT_GUARD_US (10 * 1000 * 1000LL) // ignore boot/Wi-Fi transients
 #define WAKE_SILENCE_US    (1500 * 1000LL)     // silence after speech ends the session
 #define WAKE_NO_SPEECH_US  (4 * 1000 * 1000LL) // no speech at all after the wake word
 #define WAKE_SESSION_MAX_US (25 * 1000 * 1000LL)
@@ -104,7 +109,7 @@ static const char *TAG = "espmic";
 //                              dev_pub(65) || sig_dev(72 over "ESPMACK3"||header||nonce||dn||
 //                              dev_pub||mac_pub) || AES-GCM tag(16, AAD = bytes 0..180)
 //   AUDIO (device -> Mac)      12-byte header || AES-GCM ciphertext(960) || tag(16)
-//   session key = HKDF-SHA256(ikm=PSK, salt=client_nonce||device_nonce, info="espmic v3 session")
+//   session key = HKDF-SHA256(ikm=PSK, salt=client_nonce||device_nonce, info="flowmic v3 session")
 //   GCM IV = ('A','C') or ('A','U') || 2 zero bytes || uint64 LE seq; header is the AAD.
 #define PROTO_VERSION    3
 #define PSK_LEN          32
@@ -116,11 +121,11 @@ static const char *TAG = "espmic";
 #define GCM_TAG_LEN      16
 #define AUDIO_PLAIN_LEN  (FRAME_SAMPLES * (int)sizeof(int16_t))
 
-enum { PKT_SUBSCRIBE = 1, PKT_ACK = 2, PKT_AUDIO = 3, PKT_ENTER = 4 };
+enum { PKT_SUBSCRIBE = 1, PKT_ACK = 2, PKT_AUDIO = 3, PKT_ENTER = 4, PKT_CANCEL = 5 };
 enum { FLAG_START = 1 << 0, FLAG_END = 1 << 1, FLAG_CHARGING = 1 << 2, FLAG_HANDSFREE = 1 << 3 };
 
 typedef struct __attribute__((packed)) {
-    char magic[4];    // "EMIC"
+    char magic[4];    // "FMIC"
     uint8_t version;  // PROTO_VERSION
     uint8_t type;     // PKT_*
     uint8_t flags;    // FLAG_*
@@ -133,6 +138,7 @@ typedef struct __attribute__((packed)) {
 #define ACK_AAD_LEN          (ACK_PACKET_LEN - GCM_TAG_LEN)
 #define AUDIO_PACKET_LEN     (sizeof(pkt_hdr_t) + AUDIO_PLAIN_LEN + GCM_TAG_LEN)
 #define ENTER_PACKET_LEN     (sizeof(pkt_hdr_t) + GCM_TAG_LEN)
+#define CANCEL_PACKET_LEN    (sizeof(pkt_hdr_t) + GCM_TAG_LEN)
 
 static uint8_t s_psk[PSK_LEN];
 static uint8_t s_device_nonce[DEVICE_NONCE_LEN];  // fresh per boot; makes session keys unique
@@ -350,7 +356,7 @@ static bool peer_get(struct sockaddr_in *out, bool in_talk) {
 }
 
 static void hdr_fill(pkt_hdr_t *h, uint8_t type, uint8_t flags, uint32_t seq) {
-    memcpy(h->magic, "EMIC", 4);
+    memcpy(h->magic, "FMIC", 4);
     h->version = PROTO_VERSION;
     h->type = type;
     h->flags = flags | (atomic_load(&s_charging) ? FLAG_CHARGING : 0);
@@ -365,6 +371,7 @@ typedef enum {
     G_LATCH_ARM,  // second click is down: hands-free, waiting for its release
     G_LATCHED,    // hands-free: streaming until the next press
     G_STOP,       // stop click is down: end on release
+    G_CANCEL,     // recording canceled by PLUS: ignore until the talk button is released
 } gesture_t;
 
 typedef struct {
@@ -400,11 +407,14 @@ static void gesture_step(gesture_ctx_t *g, bool pressed, int64_t now) {
     case G_STOP:
         if (!pressed) g->state = G_IDLE;
         break;
+    case G_CANCEL:
+        if (!pressed) g->state = G_IDLE;
+        break;
     }
 }
 
 static bool ptt_pressed(void) {
-#ifdef ESPMIC_SELFTEST
+#ifdef FLOWMIC_SELFTEST
     // Bench test build: simulate holding the button 8 s out of every 12 s, starting 10 s after boot.
     const int64_t s = esp_timer_get_time() / 1000000;
     if (s >= 10 && (s - 10) % 12 < 8) return true;
@@ -432,12 +442,17 @@ static void audio_task(void *arg) {
     // Wake-word session ("hey rick"): hands-free stream that stops itself on silence.
     bool wake_active = false;
     bool wake_speech = false;
-    bool ww_fed = false;
+    bool ww_streaming = false;
+    static int16_t ww_pre[WAKE_PRE_N];
+    int ww_pre_w = 0;
     int wake_hits = 0;
+    int wake_peak = 0;
     int wake_tick = 0;
+    int64_t ww_last_loud_us = 0;
     int64_t wake_start_us = 0, wake_last_speech_us = 0, wake_cooldown_until_us = 0;
     bool enter_prev = false;
     uint32_t enter_seq = 0;
+    uint32_t cancel_seq = 0;
 
     for (;;) {
         if (esp_codec_dev_read(s_mic, in, sizeof(in)) != ESP_CODEC_DEV_OK) {
@@ -494,37 +509,62 @@ static void audio_task(void *arg) {
         }
 
         // Wake-word detection while idle, enabled and past the 1 s cooldown.
+        // Quiet rooms skip the FFT/mel front end entirely; a 512 ms pre-roll is flushed
+        // when audio becomes loud so the model still sees the full wake phrase.
         const bool wake_on = atomic_load(&s_wake_on);
-        const bool wake_eligible = wake_on && gesture.state == G_IDLE && !wake_active && now >= wake_cooldown_until_us;
+        const bool wake_eligible = wake_on && gesture.state == G_IDLE && !wake_active &&
+                                   now >= wake_cooldown_until_us && now >= WAKE_BOOT_GUARD_US;
+        for (int i = 0; i < FRAME_SAMPLES / 3; i++) {
+            ww_pre[ww_pre_w] = pcm16[i];
+            ww_pre_w = (ww_pre_w + 1) & (WAKE_PRE_N - 1);
+        }
+        wake_peak = (wake_peak * 127) >> 7;
         if (wake_eligible) {
-            ww_push_16k(pcm16, FRAME_SAMPLES / 3);
-            ww_fed = true;
+            if (frame_peak > wake_peak) wake_peak = frame_peak;
+            if (frame_peak >= WAKE_ACTIVITY_PEAK) ww_last_loud_us = now;
+        }
+        const bool ww_active = wake_eligible && ww_last_loud_us &&
+                               (now - ww_last_loud_us < WAKE_HOLD_US);
+        if (ww_active) {
+            if (!ww_streaming) {
+                ww_streaming = true;
+                ww_reset();
+                const int first = WAKE_PRE_N - ww_pre_w;
+                ww_push_16k(ww_pre + ww_pre_w, first);
+                if (ww_pre_w) ww_push_16k(ww_pre, ww_pre_w);
+            } else {
+                ww_push_16k(pcm16, FRAME_SAMPLES / 3);
+            }
             if (++wake_tick >= 5) {  // score every 50 ms: inference takes ~32 ms on this board
                 wake_tick = 0;
-                if (ww_ready()) {
+                if (ww_ready() && wake_peak >= WAKE_ACTIVITY_PEAK) {
                     const float sc = ww_score();
                     if (sc >= WW_THRESHOLD) {
                         if (++wake_hits >= WW_TRIGGER_COUNT) {
                             wake_hits = 0;
-                            if (have_peer && session_valid) {
+                            if (wake_peak >= WAKE_MIN_PEAK && have_peer && session_valid) {
+                                const int hit_peak = wake_peak;
                                 wake_active = true;
                                 wake_speech = false;
                                 wake_start_us = now;
                                 wake_last_speech_us = now;
+                                wake_peak = 0;
+                                ww_last_loud_us = 0;
                                 ww_reset();
-                                ww_fed = false;
-                                ESP_LOGI(TAG, "wake word: hey rick (score %.2f)", sc);
+                                ESP_LOGI(TAG, "wake word: hey rick (score %.2f peak %d)", sc, hit_peak);
                             }
                         }
                     } else {
                         wake_hits = 0;
                     }
+                } else {
+                    wake_hits = 0;
                 }
             }
         } else {
-            if (ww_fed) {
+            if (ww_streaming) {
+                ww_streaming = false;
                 ww_reset();
-                ww_fed = false;
             }
             wake_tick = 0;
             wake_hits = 0;
@@ -546,14 +586,47 @@ static void audio_task(void *arg) {
                 wake_active = false;
                 wake_cooldown_until_us = now + 1 * 1000 * 1000LL;
                 ww_reset();
-                ww_fed = false;
+                ww_streaming = false;
             }
         }
 
-        // Right button (PLUS): ask the Mac to tap Enter (submit), authenticated like audio.
+        // Right button (PLUS): while recording, cancel (Mac taps Escape and ends Wispr Flow's
+        // recording); otherwise ask the Mac to tap Enter (submit). Both use authenticated packets.
+        const bool recording = gesture.state != G_IDLE || wake_active;
         const bool enter_down = gpio_get_level(PIN_BTN_ENTER) == 0;
         if (enter_down && !enter_prev) {
-            if (have_peer && session_valid) {
+            if (recording) {
+                if (have_peer && session_valid) {
+                    uint8_t cpkt[CANCEL_PACKET_LEN];
+                    pkt_hdr_t *ch = (pkt_hdr_t *)cpkt;
+                    hdr_fill(ch, PKT_CANCEL, 0, cancel_seq);
+                    uint8_t civ[12];
+                    gcm_iv(civ, 'A', 'C', cancel_seq);
+                    uint8_t dummy = 0;
+                    xSemaphoreTake(s_gcm_lock, portMAX_DELAY);
+                    const int crc = mbedtls_gcm_crypt_and_tag(&s_gcm_audio, MBEDTLS_GCM_ENCRYPT, 0, civ, sizeof(civ),
+                                                              cpkt, sizeof(pkt_hdr_t), &dummy, &dummy, GCM_TAG_LEN,
+                                                              cpkt + sizeof(pkt_hdr_t));
+                    xSemaphoreGive(s_gcm_lock);
+                    if (crc == 0 && sendto(s_sock, cpkt, sizeof(cpkt), 0, (struct sockaddr *)&dst, sizeof(dst)) >= 0) {
+                        ESP_LOGI(TAG, "cancel sent");
+                        cancel_seq++;
+                    } else {
+                        ESP_LOGW(TAG, "cancel send failed");
+                    }
+                } else {
+                    ESP_LOGI(TAG, "cancel ignored: no session");
+                }
+                if (wake_active) {
+                    wake_active = false;
+                    wake_speech = false;
+                    wake_cooldown_until_us = now + 1 * 1000 * 1000LL;
+                    ww_reset();
+                    ww_streaming = false;
+                }
+                gesture.state = G_CANCEL;  // stop streaming immediately; wait out a held button
+                ESP_LOGI(TAG, "recording canceled (PLUS)");
+            } else if (have_peer && session_valid) {
                 uint8_t epkt[ENTER_PACKET_LEN];
                 pkt_hdr_t *eh = (pkt_hdr_t *)epkt;
                 hdr_fill(eh, PKT_ENTER, 0, enter_seq);
@@ -577,8 +650,9 @@ static void audio_task(void *arg) {
         }
         enter_prev = enter_down;
 
-        const bool handsfree = gesture.state >= G_LATCH_ARM || wake_active;
-        const bool ptt = gesture.state != G_IDLE || wake_active;
+        const bool handsfree = gesture.state == G_LATCH_ARM || gesture.state == G_LATCHED ||
+                               gesture.state == G_STOP || wake_active;
+        const bool ptt = (gesture.state != G_IDLE && gesture.state != G_CANCEL) || wake_active;
         const bool talking = ptt && have_peer;
         atomic_store(&s_ptt, ptt);
         atomic_store(&s_handsfree, handsfree);
@@ -617,7 +691,7 @@ static void audio_task(void *arg) {
 // ---------------------------------------------------------------- crypto
 
 static bool psk_load(void) {
-    const char *hex = ESPMIC_PSK;
+    const char *hex = FLOWMIC_PSK;
     if (strlen(hex) != PSK_LEN * 2) return false;
     for (int i = 0; i < PSK_LEN; i++) {
         int v = 0;
@@ -644,7 +718,7 @@ static void hmac_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
 // HKDF-SHA256 producing 32 bytes: extract (salt = client||device nonce, ikm = PSK),
 // then one expand block T(1) = HMAC(PRK, info || 0x01).
 static bool session_key_derive(const uint8_t client_nonce[CLIENT_NONCE_LEN], uint8_t out[PSK_LEN]) {
-    static const char info[] = "espmic v3 session";
+    static const char info[] = "flowmic v3 session";
     uint8_t salt[CLIENT_NONCE_LEN + DEVICE_NONCE_LEN];
     memcpy(salt, client_nonce, CLIENT_NONCE_LEN);
     memcpy(salt + CLIENT_NONCE_LEN, s_device_nonce, DEVICE_NONCE_LEN);
@@ -731,10 +805,10 @@ static void wifi_store_save(void) {
     nvs_close(h);
 }
 
-static void wifi_store_load_seed(void) {
+static void wifi_store_load(void) {
     memset(&s_wifi_nets, 0, sizeof s_wifi_nets);
     s_wifi_nets.version = 1;
-    bool changed = false;
+    bool reset = false;
     nvs_handle_t h;
     if (nvs_open("wifi", NVS_READONLY, &h) == ESP_OK) {
         wifi_store_t tmp;
@@ -744,24 +818,16 @@ static void wifi_store_load_seed(void) {
             if (!wifi_store_valid()) {
                 memset(&s_wifi_nets, 0, sizeof s_wifi_nets);
                 s_wifi_nets.version = 1;
-                changed = true;
+                reset = true;
             }
         } else {
-            changed = true;
+            reset = true;
         }
         nvs_close(h);
     } else {
-        changed = true;
+        reset = true;
     }
-    // Every compiled network is merged into the saved list, so changing
-    // setup-wifi.sh + reflashing adds a network instead of replacing old ones.
-#ifdef WIFI_SAVED_COUNT
-    for (int i = 0; i < WIFI_SAVED_COUNT; i++) {
-        if (wifi_store_upsert(WIFI_SAVED_NETS[i][0], WIFI_SAVED_NETS[i][1])) changed = true;
-    }
-#endif
-    if (wifi_store_upsert(WIFI_SSID, WIFI_PASS)) changed = true;
-    if (changed) wifi_store_save();
+    if (reset) wifi_store_save();
     ESP_LOGI(TAG, "wifi: %u saved network(s)", (unsigned)s_wifi_nets.count);
 }
 
@@ -844,7 +910,7 @@ static void wifi_mgr_task(void *arg) {
             continue;
         }
         if (!wifi_connect_best()) {
-            vTaskDelay(pdMS_TO_TICKS(3000));
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(3000));
             continue;
         }
         for (int i = 0; i < 30 && !atomic_load(&s_wifi_up); i++) {
@@ -857,8 +923,64 @@ static void wifi_mgr_task(void *arg) {
     }
 }
 
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool unhex_token(const char *hex, char *out, size_t cap) {
+    const size_t n = strlen(hex);
+    if (n == 0 || (n & 1) || n / 2 >= cap) return false;
+    for (size_t i = 0; i < n / 2; i++) {
+        const int hi = hex_val(hex[i * 2]);
+        const int lo = hex_val(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (char)((hi << 4) | lo);
+    }
+    out[n / 2] = '\0';
+    return true;
+}
+
+// Runtime Wi-Fi provisioning over the USB console, e.g.:
+//   FLOWMIC_WIFI <hex(ssid)> <hex(password)>
+// The credential is written only to this device's NVS namespace ("wifi"); it is
+// not compiled into the firmware, and survives normal reflashes. `--erase` wipes it.
+static void wifi_provision_task(void *arg) {
+    (void)arg;
+    setvbuf(stdin, NULL, _IONBF, 0);
+    char line[384];
+    while (fgets(line, sizeof line, stdin)) {
+        char *save = NULL;
+        char *cmd = strtok_r(line, " \t\r\n", &save);
+        char *ssid_hex = strtok_r(NULL, " \t\r\n", &save);
+        char *pass_hex = strtok_r(NULL, " \t\r\n", &save);
+        if (!cmd) continue;
+        if (strcmp(cmd, "FLOWMIC_WIFI") != 0) continue;
+        char ssid[33] = {0};
+        char pass[65] = {0};
+        const bool ok = ssid_hex && pass_hex &&
+                        unhex_token(ssid_hex, ssid, sizeof ssid) &&
+                        unhex_token(pass_hex, pass, sizeof pass) &&
+                        strlen(ssid) >= 1 && strlen(ssid) <= 32 &&
+                        strlen(pass) >= 8 && strlen(pass) <= 63;
+        if (!ok) {
+            printf("FLOWMIC_WIFI_ERR\n");
+            fflush(stdout);
+            continue;
+        }
+        if (wifi_store_upsert(ssid, pass)) wifi_store_save();
+        ESP_LOGI(TAG, "wifi: provisioned network (%u saved)", (unsigned)s_wifi_nets.count);
+        printf("FLOWMIC_WIFI_OK\n");
+        fflush(stdout);
+        if (s_wifi_mgr) xTaskNotifyGive(s_wifi_mgr);
+    }
+    vTaskDelete(NULL);
+}
+
 static void wifi_init(void) {
-    wifi_store_load_seed();
+    wifi_store_load();
     esp_netif_create_default_wifi_sta();
     const wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
@@ -874,11 +996,12 @@ static void wifi_init(void) {
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
     xTaskCreate(wifi_mgr_task, "wifi_mgr", 6144, NULL, 4, &s_wifi_mgr);
+    xTaskCreate(wifi_provision_task, "wifi_prov", 4096, NULL, 4, NULL);
 
     ESP_ERROR_CHECK(mdns_init());
-    ESP_ERROR_CHECK(mdns_hostname_set(CONFIG_ESPMIC_MDNS_HOST));
-    ESP_ERROR_CHECK(mdns_instance_name_set("Waveshare Mic"));
-    ESP_ERROR_CHECK(mdns_service_add(NULL, "_espmic", "_udp", UDP_PORT, NULL, 0));
+    ESP_ERROR_CHECK(mdns_hostname_set(CONFIG_FLOWMIC_MDNS_HOST));
+    ESP_ERROR_CHECK(mdns_instance_name_set("Flow Mic"));
+    ESP_ERROR_CHECK(mdns_service_add(NULL, "_flowmic", "_udp", UDP_PORT, NULL, 0));
 }
 
 static void net_task(void *arg) {
@@ -911,7 +1034,7 @@ static void net_task(void *arg) {
         const int n = recvfrom(s_sock, buf, sizeof(buf), 0, (struct sockaddr *)&from, &from_len);
         if (n != (int)SUBSCRIBE_PACKET_LEN) continue;
         const pkt_hdr_t *in = (const pkt_hdr_t *)buf;
-        if (memcmp(in->magic, "EMIC", 4) != 0 || in->version != PROTO_VERSION ||
+        if (memcmp(in->magic, "FMIC", 4) != 0 || in->version != PROTO_VERSION ||
             in->type != PKT_SUBSCRIBE || in->flags != 0) {
             continue;
         }
@@ -1518,7 +1641,7 @@ static void face_draw_frame(int yoff, int gain, bool blink, float look, float mo
 
 // Scans the intensity buffers out to the panel: barrel bow, noise, flicker,
 // vignette and scanlines, then the 64-step green phosphor ramp.
-static void crt_present(uint32_t frame) {
+static void crt_present(uint32_t frame, bool use_persist) {
     static int dx2[LCD_W];
     static bool dx2_ready = false;
     if (!dx2_ready) {
@@ -1546,7 +1669,7 @@ static void crt_present(uint32_t frame) {
                 int v = 0;
                 if ((unsigned)xs < LCD_W) {
                     const int i = y * LCD_W + xs;
-                    const int l = s_lum[i] > s_persist[i] ? s_lum[i] : s_persist[i];
+                    const int l = use_persist && s_persist[i] > s_lum[i] ? s_persist[i] : s_lum[i];
                     const int n = (int)((rng >> 12) & 7) - 3;
                     v = l ? l + n : (n > 1 ? n - 1 : 0);
                 } else {
@@ -1572,10 +1695,10 @@ static void crt_present(uint32_t frame) {
 
 // ---- Wake-word on/off setting (NVS key "wake_on"; default from Kconfig) ----
 static bool wake_setting_load(void) {
-    const uint8_t def = CONFIG_ESPMIC_WAKE_WORD_DEFAULT ? 1 : 0;
+    const uint8_t def = CONFIG_FLOWMIC_WAKE_WORD_DEFAULT ? 1 : 0;
     uint8_t v = def;
     nvs_handle_t h;
-    if (nvs_open("espmic", NVS_READWRITE, &h) == ESP_OK) {
+    if (nvs_open("flowmic", NVS_READWRITE, &h) == ESP_OK) {
         uint8_t stored = 0, migrated = 0;
         const bool have_stored = nvs_get_u8(h, "wake_on", &stored) == ESP_OK;
         if (nvs_get_u8(h, "wake_default_v3", &migrated) != ESP_OK) {
@@ -1599,7 +1722,7 @@ static bool wake_setting_load(void) {
 
 static void wake_setting_save(bool on) {
     nvs_handle_t h;
-    if (nvs_open("espmic", NVS_READWRITE, &h) == ESP_OK) {
+    if (nvs_open("flowmic", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_u8(h, "wake_on", on ? 1 : 0);
         nvs_commit(h);
         nvs_close(h);
@@ -1646,6 +1769,7 @@ static void ui_task(void *arg) {
     int64_t pwr_started = 0, pwr_down_since = 0;
     float env = 300.0f, idle_phase = 0.0f;
     float face_mix = 0.0f;
+    bool prev_mic_active = false;
     uint32_t frame = 0;
     int64_t fps_t0 = esp_timer_get_time();
     uint32_t fps_frames = 0;
@@ -1713,18 +1837,18 @@ static void ui_task(void *arg) {
         const bool show_face = !mic_active;
 
         // Phosphor persistence: decay the trail, then stamp the new trace.
-        for (int i = 0; i < LCD_W * LCD_H; i++) s_persist[i] = (uint8_t)((s_persist[i] * 178) >> 8);
+        // s_persist can spill into PSRAM; don't touch it while the face is shown,
+        // and clear the stale trail when entering the mic view.
+        if (mic_active && !prev_mic_active) {
+            memset(s_persist, 0, LCD_W * LCD_H);
+        }
+        prev_mic_active = mic_active;
         if (mic_active) {
+            for (int i = 0; i < LCD_W * LCD_H; i++) s_persist[i] = (uint8_t)((s_persist[i] * 178) >> 8);
             if (peak >= 120) ui_wave(s_scope, SCOPE_SAMPLES, peak, &env);
             else ui_idle_wave(&idle_phase);
         }
-        if (show_face) {
-            face_mix += 90.0f;  // quick return to the face (~3 frames)
-            if (face_mix > 255.0f) face_mix = 255.0f;
-        } else {
-            face_mix -= 42.0f;  // ~0.3 s fade into the waveform
-            if (face_mix < 0.0f) face_mix = 0.0f;
-        }
+        face_mix = show_face ? 255.0f : 0.0f;  // instant cut: no frame-count fade
         const uint8_t ui_alpha = (uint8_t)(255 - (int)face_mix);
 
         // Static HUD layer.
@@ -1839,7 +1963,7 @@ static void ui_task(void *arg) {
             ui_text_right(232, UI_FOOT_Y, batt, 140);
         }
 
-        crt_present(fno);
+        crt_present(fno, mic_active);
 
         ++fps_frames;
         const int64_t now = esp_timer_get_time();
@@ -1881,7 +2005,7 @@ void app_main(void) {
     mbedtls_gcm_init(&s_gcm_ack);
     mbedtls_gcm_init(&s_gcm_audio);
     if (!psk_load()) {
-        ESP_LOGE(TAG, "ESPMIC_PSK in wifi_secrets.h must be 64 hex characters");
+        ESP_LOGE(TAG, "FLOWMIC_PSK in wifi_secrets.h must be 64 hex characters");
         abort();
     }
     if (!identity_init()) {
@@ -1920,6 +2044,6 @@ void app_main(void) {
 
     xTaskCreate(net_task, "net", 12288, NULL, 5, NULL);  // ECDSA handshake needs stack headroom
     xTaskCreatePinnedToCore(audio_task, "audio", 6144, NULL, 6, NULL, 1);
-    xTaskCreate(ui_task, "ui", 8192, NULL, 3, NULL);
+    xTaskCreatePinnedToCore(ui_task, "ui", 8192, NULL, 3, NULL, 0);
     xTaskCreate(battery_task, "battery", 3072, NULL, 2, NULL);
 }

@@ -94,7 +94,7 @@ def synth(voice, rate, text, path, timeout=30):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="/tmp/espmic-ww-data")
+    ap.add_argument("--out", default="/tmp/flowmic-ww-data")
     ap.add_argument("--workers", type=int, default=8)
     args = ap.parse_args()
     os.makedirs(os.path.join(args.out, "pos"), exist_ok=True)
