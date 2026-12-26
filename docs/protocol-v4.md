@@ -111,12 +111,10 @@ must be strictly newer (replays dropped).
 Header 12 (type 4, seq = enter seq) ‖ GCM tag 16 (empty plaintext; IV = `gcm_iv('A','E', seq)`;
 AAD = header). Sent when Touch-LCD right PLUS is tapped (or ePaper BOOT is tapped <250 ms) while
 **not** recording during an authenticated session; with no peer/session the device sends nothing.
-On ePaper, a single BOOT tap during hands-free/wake recording sends CANCEL (Escape + end stream);
-a double BOOT tap ends the stream without Escape so the receiver drains audio and pastes. An
-idle single BOOT tap is sent as ENTER after `CLICK_GAP_US` (~250 ms) so it can be distinguished
-from a double-click starting hands-free. On Touch-LCD, BOOT single/double tap has the same
-cancel/submit behavior while hands-free; right PLUS still cancels while recording and sends
-ENTER while idle.
+On ePaper, a BOOT tap during a wake session does not send ENTER: it ends the wake stream (AUDIO
+`FLAG_END`) so the receiver drains audio and releases Fn to paste; a short PWR tap sends CANCEL.
+An idle ePaper single BOOT tap is sent after `CLICK_GAP_US` (~250 ms) so a double-click can
+instead latch hands-free streaming until the next BOOT tap.
 Receiver requires a valid tag and strictly newer enter seq, then synthesizes a Return key tap
 (keycode 36). If a dictation session is still active, the Return is queued until Fn is released
 plus `FLOWMIC_ENTER_DELAY` (default 0.4 s). If any paired device has an active talk, ENTER is
@@ -126,9 +124,7 @@ treated as cancel. Missing Accessibility logs `enter key: Accessibility permissi
 
 Header 12 (type 5, seq = cancel seq) ‖ GCM tag 16 (empty plaintext; IV = `gcm_iv('A','X', seq)`;
 AAD = header). Sent when Touch-LCD right PLUS is tapped while recording (hold-to-talk, hands-free,
-or wake session), when either board's BOOT is single-tapped during hands-free/wake recording (after
-~250 ms tap decision; double-tap submits instead), or when ePaper short-presses PWR while recording.
-The device stops streaming
+or wake session), or ePaper short-presses PWR while recording. The device stops streaming
 immediately (next AUDIO carries `FLAG_END`; a held talk button is ignored until release). Receiver
 requires a valid tag and strictly newer cancel seq, clears any queued Return, stops all active
 peer-device talkers, taps Escape (keycode 53) to cancel Wispr Flow's recording, and releases Fn /
