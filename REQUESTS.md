@@ -8,7 +8,7 @@ Status of the operator's requests, newest first. Updated as work lands (all code
 | 1 | Fix Wispr Flow not triggering again | Done | receiver resets audio replay window on new device session (`mac/receiver/main.swift`) |
 | 2 | Clearer visual feedback when the mic is open, keeping green phosphor (no red) | Done | tall inverse `REC` / `MIC OPEN` banner, thick pulsing border, inverse `MIC OPEN` footer with mode (`firmware/main/main.c`) |
 | 3 | Voice wake word `hey rick`, hardcoded phrase, on/off toggle, non-invasive | Partial (device detects and opens hands-free live; synthetic-TTS held-out recall ~0.45; real-voice/FPR + physical touch/PWR toggle validation pending) | `tools/wakeword/` + `tools/wakeword/README.md` (50 ms cadence, threshold 0.97, N=1), `firmware/main/wakeword_model.h`, `firmware/main/wakeword.c/.h` (`-O3`, PSRAM buffers), wake session + touch (2-poll debounce)/PWR toggle in `firmware/main/main.c`, `ESPMIC_WAKE_WORD_DEFAULT` in `firmware/main/Kconfig.projbuild` |
-| 4 | Repo easily portable; a buddy can download and flash a new or wiped device | Done (fresh public clone + clean-checkout builds verified; docs/scripts fixed; topics set; no LICENSE yet) | Kconfig board pins/mDNS host, README "Using another board" + install/flash steps, `scripts/flash-firmware.sh`, `scripts/setup-wifi.sh`, remote `bauti-defi/esp-mic` |
+| 4 | Repo easily portable; a buddy can download and flash a new or wiped device | Done (fresh public clone + clean-checkout builds verified; docs/scripts fixed; topics set; GPL-3.0 LICENSE added) | Kconfig board pins/mDNS host, README "Using another board" + install/flash steps, `scripts/flash-firmware.sh`, `scripts/setup-wifi.sh`, `LICENSE`, remote `bauti-defi/esp-mic` |
 | 5 | Keep everything uploaded to GitHub properly as we go | Done (all slices committed and pushed to `main`; secrets kept out of git, history audited) | remote `bauti-defi/esp-mic` |
 | 6 | Keep a list of all recent requests | Done | this file |
 | 6a | No open ports / local-machine security risks from the project | Done | `SECURITY.md` (audit: outbound UDP only, no listeners, secrets 0600, protocol v3 auth on ACK/audio/ENTER, wake word on-device) |
@@ -32,12 +32,11 @@ Status of the operator's requests, newest first. Updated as work lands (all code
   accepted; protocol v3 pairing/reconnect/re-pair and all three negative probes rejected; wake
   word opened a hands-free session live. Still pending: physical touch/PWR wake toggle verification,
   real-voice/ambient false-trigger testing, and Enter-during-dictation paste timing check.
-- Network note (2026-12-26): Mac Wi-Fi moved to 192.168.1.107 while the device still joins
-  `[redacted-network]` at [redacted-ip]. mDNS does not cross subnets, so the receiver was
-  installed with `ESPMIC_HOST=[redacted-ip]` and works over the routed path, but UDP loss during
-  wake/wake sessions was ~40%. To fix audio reliability, update the device Wi-Fi to the Mac's
-  current 2.4 GHz network via `scripts/setup-wifi.sh` + rebuild/flash, then reinstall the receiver
-  without `ESPMIC_HOST` so it uses `espmic.local`.
+- Network note (2026-12-26, resolved): device was moved to the Mac's 2.4 GHz Wi-Fi (`~/.config/espmic`
+  updated via `scripts/setup-wifi.sh`, NVS pairing preserved), now `espmic.local` = 192.168.1.108
+  on the same subnet as Mac 192.168.1.107. Receiver reinstalled without `ESPMIC_HOST`; it resolves
+  `espmic.local`, session authenticated, device connected, no Accessibility re-grant needed.
+- License: GPL-3.0 added (matches BlackHole driver build).
 - Wake-word cadence note: on-device CNN inference takes ~32 ms; firmware scores every 50 ms
   (I2S DMA 80 ms), uses threshold 0.97 / N=1, opens hands-free only with an authenticated session,
   and auto-stops on silence/no-speech/peer loss/button/25 s. Real-voice accuracy is unverified.

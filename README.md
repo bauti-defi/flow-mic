@@ -398,3 +398,7 @@ docs/             protocol-v3.md (wire protocol v3, including the ENTER packet)
 SECURITY.md       local/LAN exposure audit and notes
 REQUESTS.md       recent operator requests and status
 ```
+
+## License
+
+GPL-3.0 (`LICENSE`), matching the BlackHole virtual audio driver built by `mac/driver/build.sh`.
