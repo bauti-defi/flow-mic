@@ -588,7 +588,7 @@ final class Receiver: @unchecked Sendable {
     private func tick() {
         let now = Date()
         // Hard caps, enforced here regardless of what the device claims.
-        if dictationKey.handsFree && !handsFreeCapped && now.timeIntervalSince(handsFreeStarted) > handsFreeCap {
+        if talkActive && dictationKey.handsFree && !handsFreeCapped && now.timeIntervalSince(handsFreeStarted) > handsFreeCap {
             handsFreeCapped = true
             log("hands-free cap (\(Int(handsFreeCap))s): releasing key")
             dictationKey.endNow()
@@ -909,8 +909,6 @@ final class Receiver: @unchecked Sendable {
                 talkActive = false
                 talkRejected = false
                 holdCapped = false
-                handsFreeCapped = false
-                handsFreeStarted = .distantPast
                 let secs = now.timeIntervalSince(talkStarted)
                 let peakDB = 20 * log10(max(Double(talkPeak), 1) / 32768)
                 log(String(format: "talk end: %.1fs, %d packets, %d lost, %d underruns, peak %.1f dBFS",

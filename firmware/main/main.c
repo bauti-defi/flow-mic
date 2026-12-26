@@ -1719,10 +1719,10 @@ static void ui_task(void *arg) {
             else ui_idle_wave(&idle_phase);
         }
         if (show_face) {
-            face_mix += 26.0f;
+            face_mix += 90.0f;  // quick return to the face (~3 frames)
             if (face_mix > 255.0f) face_mix = 255.0f;
         } else {
-            face_mix -= 42.0f;
+            face_mix -= 42.0f;  // ~0.3 s fade into the waveform
             if (face_mix < 0.0f) face_mix = 0.0f;
         }
         const uint8_t ui_alpha = (uint8_t)(255 - (int)face_mix);

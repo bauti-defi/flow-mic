@@ -253,11 +253,23 @@ if [ "$had_bin" = 1 ]; then
     fi
 fi
 
+# launchctl bootout + immediate bootstrap can race and fail with error 5; retry briefly.
+start_agent() {
+    local attempt
+    for attempt in 1 2 3; do
+        if launchctl bootstrap "$domain" "$plist" 2>/dev/null; then return 0; fi
+        sleep 1
+        launchctl bootout "$domain/$label" 2>/dev/null || true
+        sleep 1
+    done
+    launchctl bootstrap "$domain" "$plist"
+}
+
 # Leave an unchanged installed binary untouched: replacing it would revoke its TCC grant.
 if [ "$binary_unchanged" = 1 ] && [ -f "$plist" ] && cmp -s "$new_plist" "$plist"; then
     launchctl bootout "$domain/$label" 2>/dev/null || true
     echo "receiver unchanged; keeping installed binary and its permissions"
-    launchctl bootstrap "$domain" "$plist"
+    start_agent
     exit 0
 fi
 
@@ -276,7 +288,7 @@ fi
 mv "$new_plist" "$plist"
 chmod 644 "$plist"
 
-launchctl bootstrap "$domain" "$plist"
+start_agent
 echo "installed $label; logs: $log"
 if [ "$replaced" = 1 ]; then
     if [ "$permission_reset" = 1 ]; then

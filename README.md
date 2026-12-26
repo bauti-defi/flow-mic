@@ -201,7 +201,7 @@ screen below the header shows a large original animated Yes Man face (self-illum
 blinking, drifting pupils, subtle smile motion and occasional CRT vertical-roll/tear glitches)
 that fills the space where the scope frame, grid, VU meter and readouts normally sit. Pressing talk
 or triggering wake crossfades the face out into the scope grid/waveform and fades the VU meter and
-frequency / amplitude / dB readouts back in (~0.4 s), and back the other way when recording stops.
+frequency / amplitude / dB readouts back in (~0.3 s), and back to the face quickly when recording stops.
 The header carries a small monitor + signal-bars icon next to the status text: bright when Wi-Fi
 is up and an authenticated receiver session is live, dim with a slash when disconnected. The outer
 status chrome and footer remain.
