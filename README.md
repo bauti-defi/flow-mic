@@ -140,15 +140,14 @@ To use the device as a plain microphone without Wispr, run the receiver with
 | Hold **PWR** 3 s | Power off (on battery) |
 | Press PWR | Power on |
 
-The screen is a phosphor CRT scope: live waveform with fading trails, grid and centreline,
-segmented VU meter, frequency / amplitude / dB readouts and battery — green while idle, red while
-the microphone is open.
+The screen is a green phosphor CRT scope: live waveform with fading trails, grid and centreline,
+segmented VU meter, frequency / amplitude / dB readouts and battery.
 
-Microphone-open state is unmistakable: while streaming (the button is held or hands-free is active)
-the entire screen switches from green to red phosphor, a tall pulsing inverse-video `REC` /
-`MIC OPEN` banner replaces the header, a thick pulsing border wraps both the screen and the scope,
-and a solid inverse footer reads `MIC OPEN` with the current mode (`PUSH-TO-TALK` or `HANDS-FREE`).
-Idle, the screen is green and shows `SIGNAL INPUT` and a dim `STANDBY` footer, plus the link state:
+Microphone-open state is unmistakable while staying in green: while streaming (the button is held
+or hands-free is active) a tall pulsing inverse-video `REC` / `MIC OPEN` banner replaces the header,
+a thick pulsing border wraps both the screen and the scope, and a solid inverse footer reads
+`MIC OPEN` with the current mode (`PUSH-TO-TALK` or `HANDS-FREE`). Idle, it shows `SIGNAL INPUT`
+and a dim `STANDBY` footer, plus the link state:
 `SYSTEM NOMINAL` (ready), `AWAITING HOST` (receiver not running or unreachable), `NO CARRIER`
 (button held without a Mac), or `LINK DOWN`. With no audio it shows a faint idle sine and `--- HZ`.
 

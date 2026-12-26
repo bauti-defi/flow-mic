@@ -10,3 +10,5 @@ mac/driver/build/
 *.bin
 *.wav
 *.log
+__pycache__/
+*.pyc

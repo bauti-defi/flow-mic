@@ -146,7 +146,7 @@ static int16_t s_ring[SCOPE_SAMPLES * 2];  // recent mono samples (audio task wr
 static atomic_uint s_ring_w;
 static uint8_t *s_lum;      // current frame intensity (HUD + grid)
 static uint8_t *s_persist;  // phosphor trail of the waveform, decays every frame
-static uint16_t s_pal[2][64];  // [0] green standby, [1] red mic-open, panel byte order
+static uint16_t s_pal[64];  // green phosphor ramp, panel byte order
 static int16_t s_scope[SCOPE_SAMPLES];
 
 static atomic_bool s_wifi_up;
@@ -934,16 +934,14 @@ static void ui_idle_wave(float *phase) {
 }
 
 // Scans the intensity buffers out to the panel: barrel bow, noise, flicker,
-// vignette and scanlines, then the active 64-step phosphor ramp
-// (green = idle, red = microphone open).
-static void crt_present(uint32_t frame, bool mic_open) {
+// vignette and scanlines, then the 64-step green phosphor ramp.
+static void crt_present(uint32_t frame) {
     static int dx2[LCD_W];
     static bool dx2_ready = false;
     if (!dx2_ready) {
         for (int x = 0; x < LCD_W; x++) dx2[x] = (x - LCD_W / 2) * (x - LCD_W / 2);
         dx2_ready = true;
     }
-    const uint16_t *pal = s_pal[mic_open ? 1 : 0];
     uint32_t rng = frame * 2654435761u + 0x9E3779B9u;
     if (!rng) rng = 1;
     int flick = 246 + (int)((rng >> 8) % 10);  // 0.96..1.0, subtle uneven flicker
@@ -978,7 +976,7 @@ static void crt_present(uint32_t frame, bool mic_open) {
                 v = v * flick >> 8;
                 v = v * vig >> 8;
                 v = v * scan >> 8;
-                row[x] = pal[v >> 2];
+                row[x] = s_pal[v >> 2];
             }
         }
         const esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, yb, LCD_W, yb + h, s_band);
@@ -994,23 +992,15 @@ static void ui_task(void *arg) {
     s_lum = heap_caps_malloc(LCD_W * LCD_H, MALLOC_CAP_8BIT);
     s_persist = heap_caps_calloc(LCD_W * LCD_H, 1, MALLOC_CAP_8BIT);
     assert(s_lum && s_persist);
-    // 64-step ramps, gamma 1.55, panel big-endian:
-    //   [0] green phosphor  #030B05 -> #72FF85 (standby / mic closed)
-    //   [1] red phosphor    #120202 -> #FF4030 (microphone open)
-    static const uint8_t pal_cfg[2][6] = {
-        {3, 11, 5, 114, 255, 133},
-        {18, 2, 2, 255, 64, 48},
-    };
-    for (int p = 0; p < 2; p++) {
-        for (int i = 0; i < 64; i++) {
-            const float t = (float)i / 63.0f;
-            const float g = powf(t, 1.55f);
-            const int r = (int)(pal_cfg[p][0] + (pal_cfg[p][3] - pal_cfg[p][0]) * g);
-            const int gg = (int)(pal_cfg[p][1] + (pal_cfg[p][4] - pal_cfg[p][1]) * g);
-            const int b = (int)(pal_cfg[p][2] + (pal_cfg[p][5] - pal_cfg[p][2]) * g);
-            const uint16_t c = (uint16_t)(((r >> 3) << 11) | ((gg >> 2) << 5) | (b >> 3));
-            s_pal[p][i] = (uint16_t)((c >> 8) | (c << 8));
-        }
+    // Green phosphor ramp: #030B05 (background) -> #72FF85 (primary), gamma 1.55.
+    for (int i = 0; i < 64; i++) {
+        const float t = (float)i / 63.0f;
+        const float g = powf(t, 1.55f);
+        const int r = (int)(3 + (114 - 3) * g);
+        const int gg = (int)(11 + (255 - 11) * g);
+        const int b = (int)(5 + (133 - 5) * g);
+        const uint16_t c = (uint16_t)(((r >> 3) << 11) | ((gg >> 2) << 5) | (b >> 3));
+        s_pal[i] = (uint16_t)((c >> 8) | (c << 8));  // panel wants big-endian
     }
 
     bool pwr_armed = false;  // ignore the press that powered the board on
@@ -1063,8 +1053,9 @@ static void ui_task(void *arg) {
         const bool flash = ((fno / 14) & 1) == 0;  // ~0.5 s blink at ~19 fps
         memset(s_lum, 0, LCD_W * LCD_H);
         if (talking) {
-            // Microphone open: red palette, tall pulsing inverse REC/MIC OPEN banner,
-            // thick outer border and scope frame so the state reads at a glance.
+            // Microphone open (still green phosphor): tall pulsing inverse REC /
+            // MIC OPEN banner, thick outer border and scope frame so the state
+            // reads at a glance.
             const uint8_t bar = flash ? 235 : 180;
             for (int yy = 0; yy <= 18; yy++) {
                 for (int xx = 0; xx < LCD_W; xx++) lum_set(xx, yy, bar);
@@ -1120,7 +1111,7 @@ static void ui_task(void *arg) {
             ui_text_right(232, UI_FOOT_Y, batt, 140);
         }
 
-        crt_present(fno, talking);
+        crt_present(fno);
 
         ++fps_frames;
         const int64_t now = esp_timer_get_time();
