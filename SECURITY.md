@@ -55,7 +55,10 @@ Audit date: 2026-12-26. What the project exposes on the Mac and on the LAN, and 
   or deleting the `signing` directory, changes the requirement and needs one manual remove/re-add
   in System Settings. Only the local user account can replace the binary (it lives in
   `~/Library/Application Support/`), and anyone who can run as that user can also read the
-  signing keychain and password.
+  signing keychain and password. At runtime it also changes the macOS default input device via
+  CoreAudio — to Flow Mic while an authenticated device is connected, restoring the saved previous
+  input UID after 8 s without device packets or on shutdown (no TCC grant required; this affects
+  all apps that follow the system default input).
 - **Secrets on disk:** `~/.config/flowmic/mac_key` (32-byte computer private identity key),
   `~/.config/flowmic/device_pub` (pinned public device key), and a transient
   `~/.config/flowmic/wifi_networks` pending queue (deleted after successful USB provisioning) are
