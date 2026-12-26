@@ -1,18 +1,73 @@
 #!/usr/bin/env bash
 # Pairs this computer with a Flow Mic over the trusted USB serial console.
 #
-#   ./scripts/pair-device.sh [SERIAL_PORT]
+#   ./scripts/pair-device.sh [--host HOST] [--board <touch-lcd|epaper>] [--port PORT] [SERIAL_PORT]
 #
 # Sends the receiver's P-256 public identity key (FLOWMIC_PAIR <hex>) to the device, which
 # pins it in NVS and replaces any previously paired computer, and saves the device's public
-# key to ~/.config/flowmic/device_pub. Both pins are established over trusted USB, so no
-# trust-on-first-use or shared secret exists. The computer's private key never leaves
-# ~/.config/flowmic/mac_key; the device stores only the public key.
+# key to ~/.config/flowmic/devices/<device-id>/device_pub (mode 0600). The default host is
+# flowmic-<device-id>.local, matching the firmware's mDNS hostname; --host overrides it
+# (for example an IP address). --board is optional metadata saved in the same directory.
+# Both pins are established over trusted USB, so no trust-on-first-use or shared secret exists.
+# The computer's private key never leaves ~/.config/flowmic/mac_key; the device stores only
+# the public key. Pairing multiple devices adds one devices/<id>/ directory per device; the
+# legacy ~/.config/flowmic/device_pub remains readable for previously paired devices.
 # Requires the receiver to be installed first (mac/install-receiver.sh) so mac_key exists.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-port="${1:-}"
+port=""
+host=""
+board=""
+
+usage() {
+    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+die() {
+    echo "error: $*" >&2
+    exit 2
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --host)
+            [ "$#" -ge 2 ] || die "--host needs a value"
+            host="$2"; shift 2 ;;
+        --host=*)
+            host="${1#*=}"; shift ;;
+        --board)
+            [ "$#" -ge 2 ] || die "--board needs a value"
+            board="$2"; shift 2 ;;
+        --board=*)
+            board="${1#*=}"; shift ;;
+        --port)
+            [ "$#" -ge 2 ] || die "--port needs a value"
+            port="$2"; shift 2 ;;
+        --port=*)
+            port="${1#*=}"; shift ;;
+        /dev/*)
+            [ -z "$port" ] || die "serial port given twice"
+            port="$1"; shift ;;
+        *)
+            die "unknown argument: $1 (try --help)" ;;
+    esac
+done
+
+case "$board" in
+    ""|touch-lcd) ;;
+    touch_lcd_154|touch_lcd) board="touch-lcd" ;;
+    epaper|epaper_154|epaper-154) board="epaper" ;;
+    *) die "unknown board: $board (use touch-lcd or epaper)" ;;
+esac
+if [ -n "$host" ]; then
+    case "$host" in
+        *[!A-Za-z0-9.:_-]*|"") die "invalid --host: $host" ;;
+    esac
+    [ "${#host}" -le 253 ] || die "--host is too long"
+fi
+
 if [ -z "$port" ]; then
     shopt -s nullglob
     ports=(/dev/cu.usbmodem* /dev/tty.usbmodem* /dev/cu.usbserial-* /dev/ttyUSB*)
@@ -20,7 +75,7 @@ if [ -z "$port" ]; then
     if [ "${#ports[@]}" -eq 1 ]; then
         port="${ports[0]}"
     else
-        echo "Usage: $0 <serial-port>   (found: ${ports[*]:-none})" >&2
+        echo "Usage: $0 [--host HOST] [--board touch-lcd|epaper] <serial-port>   (found: ${ports[*]:-none})" >&2
         exit 2
     fi
 fi
@@ -67,13 +122,15 @@ else
 fi
 
 secrets_dir="${FLOWMIC_SECRETS_DIR:-$HOME/.config/flowmic}"
-"$py" - "$port" "$mac_pub" "$secrets_dir" <<'PY'
+"$py" - "$port" "$mac_pub" "$secrets_dir" "$host" "$board" <<'PY'
+import hashlib
 import os
+import re
 import sys
 import time
 import serial
 
-port, mac_pub, secrets_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+port, mac_pub, secrets_dir, host, board = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 ser = None
 for _ in range(40):
     try:
@@ -123,18 +180,42 @@ dev_pub = bytes.fromhex(dev_pub_hex)
 if len(dev_pub) != 65 or dev_pub[0] != 0x04:
     print("error: device returned an invalid public key", file=sys.stderr)
     sys.exit(1)
+
+device_id = hashlib.sha256(dev_pub).hexdigest()[:8]
+device_host = host or f"flowmic-{device_id}.local"
+if not re.fullmatch(r"[A-Za-z0-9.:_-]{1,253}", device_host):
+    print(f"error: invalid device host {device_host!r}", file=sys.stderr)
+    sys.exit(1)
+
+def write_atomic(path, data):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    os.chmod(os.path.dirname(path), 0o700)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
 os.makedirs(secrets_dir, mode=0o700, exist_ok=True)
 os.chmod(secrets_dir, 0o700)
-path = os.path.join(secrets_dir, "device_pub")
-tmp = f"{path}.tmp.{os.getpid()}"
-fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-try:
-    os.write(fd, dev_pub)
-    os.fsync(fd)
-finally:
-    os.close(fd)
-os.replace(tmp, path)
-print(f"saved pinned device key {path} (mode 0600)")
+devices_dir = os.path.join(secrets_dir, "devices")
+os.makedirs(devices_dir, mode=0o700, exist_ok=True)
+os.chmod(devices_dir, 0o700)
+device_dir = os.path.join(devices_dir, device_id)
+os.makedirs(device_dir, mode=0o700, exist_ok=True)
+os.chmod(device_dir, 0o700)
+write_atomic(os.path.join(device_dir, "device_pub"), dev_pub)
+write_atomic(os.path.join(device_dir, "host"), device_host.encode())
+if board:
+    write_atomic(os.path.join(device_dir, "board"), board.encode())
+print(f"saved pinned device key {os.path.join(device_dir, 'device_pub')} (mode 0600)")
+print(f"saved device host {device_host} in {os.path.join(device_dir, 'host')}")
+if board:
+    print(f"saved board metadata: {board}")
 print("paired this computer with the device over USB")
 PY
 

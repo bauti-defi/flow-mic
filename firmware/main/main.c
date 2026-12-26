@@ -1,11 +1,10 @@
 // flow-mic: push-to-talk wireless microphone for a Mac.
-// Board: Waveshare ESP32-S3-Touch-LCD-1.54.
+// Boards: Waveshare ESP32-S3-Touch-LCD-1.54 and ESP32-S3-ePaper-1.54 V2.
 //
-// While +/KEY or BOOT/- is held, the two-mic ES7210 array is mixed to mono
-// 48 kHz s16le and streamed over UDP to the Mac that most recently sent a
-// SUBSCRIBE packet. The Mac finds the device as flowmic.local (mDNS) and
-// initiates the flow, so the Mac's "block all incoming" firewall still
-// admits the replies.
+// While push-to-talk is active, the microphone is mixed to mono 48 kHz s16le
+// and streamed over UDP to the Mac that most recently sent a SUBSCRIBE packet.
+// The Mac finds the device via mDNS (flowmic-<id>.local) and initiates the
+// flow, so the Mac's "block all incoming" firewall still admits the replies.
 
 #include <math.h>
 #include <stdatomic.h>
@@ -19,7 +18,9 @@
 #include "driver/spi_master.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
 #include "es7210_adc.h"
+#endif
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_adc/adc_oneshot.h"
@@ -47,6 +48,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
+#include "epaper.h"
 #include "identity.h"
 #include "wakeword.h"
 #include "wakeword_model.h"
@@ -57,11 +59,12 @@ static const char *TAG = "flowmic";
 // Defaults match the Waveshare ESP32-S3-Touch-LCD-1.54; change them with
 // `idf.py menuconfig` -> "Flow Mic board configuration" (main/Kconfig.projbuild).
 #define PIN_POWER_LATCH ((gpio_num_t)CONFIG_FLOWMIC_PIN_POWER_LATCH)  // high keeps battery power on
-#define PIN_BAT_ADC     ((gpio_num_t)CONFIG_FLOWMIC_PIN_BAT_ADC)      // battery voltage / 3
-#define PIN_CHARGING    ((gpio_num_t)CONFIG_FLOWMIC_PIN_CHARGING)     // low while charging
-#define PIN_BTN_PWR     ((gpio_num_t)CONFIG_FLOWMIC_PIN_BTN_PWR)    // middle: power / wake toggle
-#define PIN_BTN_TALK    ((gpio_num_t)CONFIG_FLOWMIC_PIN_BTN_TALK)   // left BOOT: push-to-talk
-#define PIN_BTN_ENTER   ((gpio_num_t)CONFIG_FLOWMIC_PIN_BTN_ENTER)  // right PLUS: submit (Enter)
+#define PIN_BAT_ADC     ((gpio_num_t)CONFIG_FLOWMIC_PIN_BAT_ADC)
+#define PIN_CHARGING    ((gpio_num_t)CONFIG_FLOWMIC_PIN_CHARGING)     // low while charging (-1 = none)
+#define PIN_BTN_PWR     ((gpio_num_t)CONFIG_FLOWMIC_PIN_BTN_PWR)      // PWR: wake toggle; +BOOT 3 s = off
+#define PIN_BTN_TALK    ((gpio_num_t)CONFIG_FLOWMIC_PIN_BTN_TALK)     // BOOT: push-to-talk
+#define PIN_BTN_ENTER   ((gpio_num_t)CONFIG_FLOWMIC_PIN_BTN_ENTER)    // LCD PLUS: submit (Enter); -1 = none
+#define PIN_AUDIO_PWR   ((gpio_num_t)CONFIG_FLOWMIC_PIN_AUDIO_PWR)    // low = codec power on (-1 = always on)
 #define PIN_I2C_SDA     ((gpio_num_t)CONFIG_FLOWMIC_PIN_I2C_SDA)
 #define PIN_I2C_SCL     ((gpio_num_t)CONFIG_FLOWMIC_PIN_I2C_SCL)
 #define PIN_I2S_MCLK    ((gpio_num_t)CONFIG_FLOWMIC_PIN_I2S_MCLK)
@@ -77,10 +80,22 @@ static const char *TAG = "flowmic";
 #define PIN_LCD_BL      ((gpio_num_t)CONFIG_FLOWMIC_PIN_LCD_BL)
 #define PIN_TP_RST      ((gpio_num_t)CONFIG_FLOWMIC_PIN_TP_RST)
 #define BAT_ADC_CHANNEL ((adc_channel_t)CONFIG_FLOWMIC_BAT_ADC_CHANNEL)
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+#define BOARD_NAME "Waveshare ESP32-S3-ePaper-1.54 V2"
+#define BOARD_MDNS_TXT "epaper_154"
+#define BAT_ADC_MULT 2  // V2 board uses a 1/2 battery divider
+#define EPAPER_PTT_HOLD_US (250 * 1000LL)  // BOOT shorter press = tap (Enter/Cancel)
+#else
+#define BOARD_NAME "Waveshare ESP32-S3-Touch-LCD-1.54"
+#define BOARD_MDNS_TXT "touch_lcd_154"
+#define BAT_ADC_MULT 3  // LCD board uses a 1/3 battery divider
+#endif
 #define TOUCH_I2C_ADDR  0x15  // CST816S capacitive touch controller
 #define TOUCH_TOGGLE_MIN_US (350 * 1000LL)  // deliberate hold; reject brief ghost touches
 #define TOUCH_TOGGLE_MAX_US (1200 * 1000LL) // resting/held contact must not toggle
-#define TOUCH_LOUD_GUARD_US (500 * 1000LL)  // ignore touches during/just after loud impacts
+#define TOUCH_LOUD_GUARD_US (500 * 1000LL)  // ignore touches starting just after loud impacts
+#define TOUCH_LOUD_PEAK     2500            // loud-only guard; room speech/handling stays below this
+#define TOUCH_POLL_MS       20              // dedicated touch task cadence
 
 // ---- Audio / protocol ----
 #define SAMPLE_RATE      48000
@@ -179,10 +194,12 @@ static mbedtls_gcm_context s_gcm_audio;
 
 static int16_t s_ring[SCOPE_SAMPLES * 2];  // recent mono samples (audio task writes)
 static atomic_uint s_ring_w;
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
 static uint8_t *s_lum;      // current frame intensity (HUD + grid)
 static uint8_t *s_persist;  // phosphor trail of the waveform, decays every frame
 static uint16_t s_pal[64];  // green phosphor ramp, panel byte order
 static int16_t s_scope[SCOPE_SAMPLES];
+#endif
 
 static atomic_bool s_wifi_up;
 static atomic_bool s_talking;
@@ -199,14 +216,17 @@ static struct sockaddr_in s_peer;
 static int64_t s_peer_seen_us;
 static int s_sock = -1;
 
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
 static esp_lcd_panel_handle_t s_panel;
 static SemaphoreHandle_t s_lcd_done;
 static uint16_t *s_band;
+#endif
 
 static esp_codec_dev_handle_t s_mic;
 
 // ---------------------------------------------------------------- display
 
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
 static bool lcd_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *ev, void *ctx) {
     BaseType_t woken = pdFALSE;
     xSemaphoreGiveFromISR(s_lcd_done, &woken);
@@ -276,6 +296,7 @@ static void lcd_init(void) {
     gpio_set_direction(PIN_LCD_BL, GPIO_MODE_OUTPUT);
     gpio_set_level(PIN_LCD_BL, 1);
 }
+#endif  // !CONFIG_FLOWMIC_BOARD_EPAPER_154
 
 // ---------------------------------------------------------------- audio
 
@@ -301,6 +322,25 @@ static void mic_init(i2c_master_bus_handle_t i2c) {
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx, &std_cfg));
 
     audio_codec_i2s_cfg_t i2s_cfg = {.port = I2S_NUM_0, .rx_handle = rx};
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+    // ES8311 mono codec on the ePaper V2 board (I2C address 0x30 as expected by
+    // esp_codec_dev). The codec still frames stereo I2S; audio_task averages
+    // both slots, matching the LCD board's stereo input path.
+    audio_codec_i2c_cfg_t i2c_cfg = {.port = I2C_NUM_0, .addr = ES8311_CODEC_DEFAULT_ADDR, .bus_handle = i2c};
+    es8311_codec_cfg_t es_cfg = {
+        .ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg),
+        .gpio_if = audio_codec_new_gpio(),
+        .codec_mode = ESP_CODEC_DEV_WORK_MODE_ADC,
+        .pa_pin = -1,
+        .use_mclk = true,
+        .mclk_div = 256,
+    };
+    esp_codec_dev_cfg_t dev_cfg = {
+        .dev_type = ESP_CODEC_DEV_TYPE_IN,
+        .codec_if = es8311_codec_new(&es_cfg),
+        .data_if = audio_codec_new_i2s_data(&i2s_cfg),
+    };
+#else
     audio_codec_i2c_cfg_t i2c_cfg = {.port = I2C_NUM_0, .addr = ES7210_CODEC_DEFAULT_ADDR, .bus_handle = i2c};
     es7210_codec_cfg_t es_cfg = {
         .ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg),
@@ -311,6 +351,7 @@ static void mic_init(i2c_master_bus_handle_t i2c) {
         .codec_if = es7210_codec_new(&es_cfg),
         .data_if = audio_codec_new_i2s_data(&i2s_cfg),
     };
+#endif
     s_mic = esp_codec_dev_new(&dev_cfg);
     assert(s_mic);
     esp_codec_dev_sample_info_t fs = {.bits_per_sample = 16, .channel = 2, .sample_rate = SAMPLE_RATE};
@@ -318,7 +359,8 @@ static void mic_init(i2c_master_bus_handle_t i2c) {
     ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(s_mic, MIC_GAIN_DB));
 }
 
-// ---- Touch (CST816S on the shared I2C bus, polled; any tap toggles the wake word) ----
+// ---- Touch (CST816S on the shared I2C bus; LCD board only) ----
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
 static i2c_master_dev_handle_t s_touch;
 
 static bool touch_init(i2c_master_bus_handle_t bus) {
@@ -346,15 +388,17 @@ static bool touch_init(i2c_master_bus_handle_t bus) {
     return true;
 }
 
-// true while a finger is down: CST816S register block 0x01..0x06 is
-// GestureID(0x01), FingerNum(0x02), XH(0x03), XL(0x04), YH(0x05), YL(0x06).
-static bool touch_pressed(void) {
-    if (!s_touch) return false;
+// CST816S register block 0x01..0x06: GestureID(0x01), FingerNum(0x02),
+// XH(0x03), XL(0x04), YH(0x05), YL(0x06). Returns 1/0, or -1 on I2C error
+// so a transient bus failure is not mistaken for a finger release.
+static int touch_pressed_state(void) {
+    if (!s_touch) return 0;
     uint8_t reg = 0x01;
     uint8_t d[6];
-    if (i2c_master_transmit_receive(s_touch, &reg, 1, d, sizeof(d), 20) != ESP_OK) return false;
-    return d[1] > 0;
+    if (i2c_master_transmit_receive(s_touch, &reg, 1, d, sizeof(d), 20) != ESP_OK) return -1;
+    return d[1] > 0 ? 1 : 0;
 }
+#endif  // !CONFIG_FLOWMIC_BOARD_EPAPER_154
 
 // A peer is live if it subscribed within PEER_TIMEOUT_US. An ongoing talk keeps
 // streaming to the last peer until release, so one late SUBSCRIBE never cuts speech.
@@ -415,7 +459,13 @@ static void gesture_step(gesture_ctx_t *g, bool pressed, int64_t now) {
         break;
     case G_GAP:
         if (pressed) {
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+            // BOOT taps are reserved for Enter/Cancel; PTT presses are already
+            // deliberate holds, so double-click hands-free latching is not used.
+            const bool was_click = false;
+#else
             const bool was_click = g->release_us - g->press_us < TAP_MAX_US;
+#endif
             g->state = was_click ? G_LATCH_ARM : G_HOLD;  // after a long hold: just a bounce
             if (was_click) g->latched_us = now;
         } else if (now - g->release_us >= CLICK_GAP_US) {
@@ -438,6 +488,7 @@ static void gesture_step(gesture_ctx_t *g, bool pressed, int64_t now) {
     }
 }
 
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
 static bool ptt_pressed(void) {
 #ifdef FLOWMIC_SELFTEST
     // Bench test build: simulate holding the button 8 s out of every 12 s, starting 10 s after boot.
@@ -446,6 +497,7 @@ static bool ptt_pressed(void) {
 #endif
     return gpio_get_level(PIN_BTN_TALK) == 0;
 }
+#endif
 
 static void gcm_iv(uint8_t iv[12], char stream0, char stream1, uint32_t seq);
 
@@ -479,7 +531,12 @@ static void audio_task(void *arg) {
     int ww_active_wr = 0;
     int ww_active_count = 0;
     int64_t last_wake_reject_log_us = 0;
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+    bool talk_raw_prev = false;
+    int64_t talk_raw_press_us = 0;
+#else
     bool enter_prev = false;
+#endif
     uint32_t enter_seq = 0;
     uint32_t cancel_seq = 0;
 
@@ -507,7 +564,20 @@ static void audio_task(void *arg) {
         }
 
         const int64_t now = esp_timer_get_time();
-        const bool pressed = ptt_pressed();
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+        bool tap_event = false;
+#endif
+        bool pressed;
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+        // BOOT: short tap = Enter (idle) / Cancel (recording); hold >= 250 ms = PTT.
+        const bool raw_talk = gpio_get_level(PIN_BTN_TALK) == 0;
+        if (raw_talk && !talk_raw_prev) talk_raw_press_us = now;
+        if (!raw_talk && talk_raw_prev && now - talk_raw_press_us < EPAPER_PTT_HOLD_US) tap_event = true;
+        talk_raw_prev = raw_talk;
+        pressed = raw_talk && now - talk_raw_press_us >= EPAPER_PTT_HOLD_US;
+#else
+        pressed = ptt_pressed();
+#endif
         gesture_step(&gesture, pressed, now);
         struct sockaddr_in dst;
         const bool have_peer = peer_get(&dst, was_talking);
@@ -556,7 +626,7 @@ static void audio_task(void *arg) {
         ww_active_count += frame_active ? 1 : 0;
         ww_active_wr++;
         if (ww_active_wr >= WW_FRAMES) ww_active_wr = 0;
-        if (frame_peak >= WAKE_ACTIVITY_PEAK) atomic_store(&s_last_loud_us, now);
+        if (frame_peak >= TOUCH_LOUD_PEAK) atomic_store(&s_last_loud_us, now);
         if (wake_eligible) {
             if (frame_peak > wake_peak) wake_peak = frame_peak;
             if (frame_peak >= WAKE_ACTIVITY_PEAK) ww_last_loud_us = now;
@@ -639,11 +709,19 @@ static void audio_task(void *arg) {
             }
         }
 
-        // Right button (PLUS): while recording, cancel (Mac taps Escape and ends Wispr Flow's
-        // recording); otherwise ask the Mac to tap Enter (submit). Both use authenticated packets.
+        // Submit/Cancel: LCD PLUS button, or on ePaper a short BOOT tap. While recording,
+        // cancel (Mac taps Escape and ends Wispr Flow's recording); otherwise ask the Mac
+        // to tap Enter (submit). Both use authenticated packets.
         const bool recording = gesture.state != G_IDLE || wake_active;
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+        const bool enter_event = tap_event;
+        if (tap_event) ESP_LOGI(TAG, "BOOT tap: %s", recording ? "cancel" : "enter");
+#else
         const bool enter_down = gpio_get_level(PIN_BTN_ENTER) == 0;
-        if (enter_down && !enter_prev) {
+        const bool enter_event = enter_down && !enter_prev;
+        enter_prev = enter_down;
+#endif
+        if (enter_event) {
             if (recording) {
                 if (have_peer && session_valid) {
                     uint8_t cpkt[CANCEL_PACKET_LEN];
@@ -674,7 +752,7 @@ static void audio_task(void *arg) {
                     ww_streaming = false;
                 }
                 gesture.state = G_CANCEL;  // stop streaming immediately; wait out a held button
-                ESP_LOGI(TAG, "recording canceled (PLUS)");
+                ESP_LOGI(TAG, "recording canceled");
             } else if (have_peer && session_valid) {
                 uint8_t epkt[ENTER_PACKET_LEN];
                 pkt_hdr_t *eh = (pkt_hdr_t *)epkt;
@@ -697,7 +775,6 @@ static void audio_task(void *arg) {
                 ESP_LOGI(TAG, "enter ignored: no session");
             }
         }
-        enter_prev = enter_down;
 
         const bool handsfree = gesture.state == G_LATCH_ARM || gesture.state == G_LATCHED ||
                                gesture.state == G_STOP || wake_active;
@@ -1079,9 +1156,17 @@ static void wifi_init(void) {
     xTaskCreate(wifi_provision_task, "wifi_prov", 4096, NULL, 4, NULL);
 
     ESP_ERROR_CHECK(mdns_init());
-    ESP_ERROR_CHECK(mdns_hostname_set(CONFIG_FLOWMIC_MDNS_HOST));
+    char host[64];
+    char fp[IDENTITY_FP_LEN] = {0};
+    const uint8_t *dev_pub = identity_device_pub();
+    if (dev_pub) identity_fingerprint(dev_pub, fp);
+    if (fp[0]) snprintf(host, sizeof host, "%s-%.8s", CONFIG_FLOWMIC_MDNS_HOST, fp);
+    else snprintf(host, sizeof host, "%s", CONFIG_FLOWMIC_MDNS_HOST);
+    ESP_ERROR_CHECK(mdns_hostname_set(host));
     ESP_ERROR_CHECK(mdns_instance_name_set("Flow Mic"));
-    ESP_ERROR_CHECK(mdns_service_add(NULL, "_flowmic", "_udp", UDP_PORT, NULL, 0));
+    mdns_txt_item_t txt[] = {{"board", BOARD_MDNS_TXT}, {"proto", "4"}};
+    ESP_ERROR_CHECK(mdns_service_add(NULL, "_flowmic", "_udp", UDP_PORT, txt, 2));
+    ESP_LOGI(TAG, "mdns: %s.local (%s)", host, BOARD_NAME);
 }
 
 static void net_task(void *arg) {
@@ -1278,28 +1363,84 @@ static void battery_task(void *arg) {
     for (;;) {
         int raw = 0, mv = 0;
         if (calibrated && adc_oneshot_read(adc, BAT_ADC_CHANNEL, &raw) == ESP_OK && adc_cali_raw_to_voltage(cali, raw, &mv) == ESP_OK) {
-            const int bat_mv = mv * 3;  // on-board 1/3 divider
+            const int bat_mv = mv * BAT_ADC_MULT;
             int pct = (bat_mv - 3300) * 100 / (4200 - 3300);
             pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
             atomic_store(&s_battery, pct);
         }
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+        atomic_store(&s_charging, false);  // no charger-status GPIO wired on the ePaper V2 board
+#else
         atomic_store(&s_charging, gpio_get_level(PIN_CHARGING) == 0);
+#endif
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
 
-// Hold PWR for 3 s to cut the battery latch. On USB power the board stays on.
+// Hold BOOT + PWR together for 3 s to cut the battery latch. On USB power the board
+// stays on; latch power is restored once both buttons are released.
 static void power_off(void) {
-    ESP_LOGI(TAG, "power off");
+    ESP_LOGI(TAG, "power off (BOOT+PWR)");
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
     gpio_set_level(PIN_LCD_BL, 0);
     lcd_rect(0, 0, LCD_W, LCD_H, C_BLACK);
     vTaskDelay(pdMS_TO_TICKS(100));
+#endif
     gpio_set_level(PIN_POWER_LATCH, 0);
-    while (gpio_get_level(PIN_BTN_PWR) == 0) vTaskDelay(pdMS_TO_TICKS(50));  // still alive: USB powered
+    while (gpio_get_level(PIN_BTN_PWR) == 0 || gpio_get_level(PIN_BTN_TALK) == 0) {
+        vTaskDelay(pdMS_TO_TICKS(50));  // still alive: USB powered
+    }
     gpio_set_level(PIN_POWER_LATCH, 1);
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
     gpio_set_level(PIN_LCD_BL, 1);
+#endif
 }
 
+static void wake_toggle(const char *how);
+
+// Shared PWR/BOOT handling for both UI tasks:
+//   PWR short press (idle) -> wake-word toggle
+//   BOOT + PWR held 3 s     -> power off
+typedef struct {
+    bool pwr_prev;
+    bool pwr_armed;       // ignore the PWR press that powered the board on
+    bool pwr_combo;       // BOOT was involved in this PWR press
+    bool combo_latched;   // avoid re-triggering while combo buttons stay held
+    int64_t pwr_started;
+    int64_t combo_started;
+} pwr_btn_ctx_t;
+
+static void power_button_poll(pwr_btn_ctx_t *c, int64_t now, bool talking) {
+    const bool pwr = gpio_get_level(PIN_BTN_PWR) == 0;
+    const bool talk = gpio_get_level(PIN_BTN_TALK) == 0;
+    if (pwr && !c->pwr_prev) {
+        c->pwr_started = now;
+        c->pwr_combo = talk;
+    }
+    if (pwr && talk) {
+        c->pwr_combo = true;
+        if (!c->combo_latched) {
+            if (!c->combo_started) c->combo_started = now;
+            if (now - c->combo_started > PWR_HOLD_OFF_US) {
+                c->combo_latched = true;
+                c->combo_started = 0;
+                power_off();
+            }
+        }
+    } else {
+        c->combo_started = 0;
+        c->combo_latched = false;
+    }
+    if (!pwr && c->pwr_prev) {
+        if (c->pwr_armed && !c->pwr_combo && now - c->pwr_started < 600 * 1000LL && !talking) {
+            wake_toggle("pwr");
+        }
+        c->pwr_armed = true;
+    }
+    c->pwr_prev = pwr;
+}
+
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
 // ---------------------------------------------------------------- CRT scope UI
 // Monochrome green phosphor terminal. Each frame:
 //   1. decay the phosphor trail (s_persist)
@@ -1785,6 +1926,8 @@ static void crt_present(uint32_t frame, bool use_persist) {
     }
 }
 
+#endif  // !CONFIG_FLOWMIC_BOARD_EPAPER_154
+
 // ---- Wake-word on/off setting (NVS key "wake_on"; default from Kconfig) ----
 static bool wake_setting_load(void) {
     const uint8_t def = CONFIG_FLOWMIC_WAKE_WORD_DEFAULT ? 1 : 0;
@@ -1833,6 +1976,65 @@ static void wake_toggle(const char *how) {
     ESP_LOGI(TAG, "wake word: %s (%s)", on ? "enabled" : "disabled", how);
 }
 
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
+// Poll touch independently of LCD rendering. UI frames can take ~200 ms when
+// the scope/face animation slows down, which made a 350-1200 ms hold become an
+// unreliable 0-2 sample measurement. A dedicated 20 ms task measures the
+// physical hold directly and ignores transient I2C read failures.
+static void touch_task(void *arg) {
+    (void)arg;
+    if (!s_touch) {
+        ESP_LOGW(TAG, "touch: unavailable; touch toggle disabled");
+        vTaskDelete(NULL);
+        return;
+    }
+    bool touch_ready = false;
+    bool was_pressed = false;
+    bool noisy = false;
+    int64_t press_start_us = 0;
+    int64_t last_err_log_us = 0;
+    for (;;) {
+        const int64_t now = esp_timer_get_time();
+        if (!touch_ready && now > 1200 * 1000LL) touch_ready = true;
+        if (touch_ready) {
+            const int state = touch_pressed_state();
+            if (state < 0) {
+                if (now - last_err_log_us > 1000 * 1000LL) {
+                    ESP_LOGW(TAG, "touch: read failed");
+                    last_err_log_us = now;
+                }
+            } else {
+                const bool pressed = state > 0;
+                if (pressed && !was_pressed) {
+                    press_start_us = now;
+                    const int64_t last_loud_us = atomic_load(&s_last_loud_us);
+                    noisy = last_loud_us && now - last_loud_us < TOUCH_LOUD_GUARD_US;
+                } else if (!pressed && was_pressed) {
+                    const int64_t held_us = now - press_start_us;
+                    const int held_ms = (int)(held_us / 1000);
+                    const bool talking = atomic_load(&s_talking);
+                    if (noisy) {
+                        ESP_LOGI(TAG, "touch rejected: %d ms (loud guard)", held_ms);
+                    } else if (held_us < TOUCH_TOGGLE_MIN_US) {
+                        ESP_LOGI(TAG, "touch rejected: %d ms (too short)", held_ms);
+                    } else if (held_us > TOUCH_TOGGLE_MAX_US) {
+                        ESP_LOGI(TAG, "touch rejected: %d ms (too long)", held_ms);
+                    } else if (talking) {
+                        ESP_LOGI(TAG, "touch rejected: %d ms (talking)", held_ms);
+                    } else {
+                        ESP_LOGI(TAG, "touch toggle: held %d ms", held_ms);
+                        wake_toggle("touch");
+                    }
+                }
+                was_pressed = pressed;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
+    }
+}
+#endif  // !CONFIG_FLOWMIC_BOARD_EPAPER_154
+
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
 static void ui_task(void *arg) {
     (void)arg;
     s_lum = heap_caps_malloc(LCD_W * LCD_H, MALLOC_CAP_8BIT);
@@ -1853,12 +2055,7 @@ static void ui_task(void *arg) {
         s_pal[i] = (uint16_t)((c >> 8) | (c << 8));  // panel wants big-endian
     }
 
-    bool pwr_armed = false;  // ignore the press that powered the board on
-    bool pwr_prev = false;
-    bool touch_ready = false;
-    bool touch_noisy = false;
-    int64_t pwr_started = 0, pwr_down_since = 0;
-    int64_t touch_start_us = 0;
+    pwr_btn_ctx_t btn = {0};
     float env = 300.0f, idle_phase = 0.0f;
     float face_mix = 0.0f;
     bool prev_mic_active = false;
@@ -1867,23 +2064,8 @@ static void ui_task(void *arg) {
     uint32_t fps_frames = 0;
 
     for (;;) {
-        const bool pwr = gpio_get_level(PIN_BTN_PWR) == 0;
         const int64_t now_p = esp_timer_get_time();
-        if (pwr && !pwr_prev) pwr_started = now_p;
-        if (!pwr && pwr_prev) {
-            // Short press while idle toggles the wake word; a 3 s hold still powers off.
-            if (pwr_armed && now_p - pwr_started < 600 * 1000LL && !atomic_load(&s_talking)) wake_toggle("pwr");
-            pwr_armed = true;
-            pwr_down_since = 0;
-        }
-        if (pwr && pwr_armed) {
-            if (!pwr_down_since) pwr_down_since = now_p;
-            if (now_p - pwr_down_since > PWR_HOLD_OFF_US) {
-                power_off();
-                pwr_down_since = 0;
-            }
-        }
-        pwr_prev = pwr;
+        power_button_poll(&btn, now_p, atomic_load(&s_talking));
 
         // Snapshot the latest audio and measure it.
         const uint32_t w = atomic_load_explicit(&s_ring_w, memory_order_acquire);
@@ -1894,30 +2076,6 @@ static void ui_task(void *arg) {
             if (a > peak) peak = a;
             if (sign <= 0 && v > 120) { sign = 1; crossings++; }
             else if (sign >= 0 && v < -120) { sign = -1; crossings++; }
-        }
-        // Touch: toggle wake word only on release of a deliberate 350-1200 ms press
-        // while idle, and ignore contacts during/just after loud audio. Brief ghost
-        // touches (e.g. from placing the device down) and held/resting contact are ignored.
-        if (!touch_ready && now_p > 1200 * 1000LL) touch_ready = true;
-        if (touch_ready) {
-            const int64_t last_loud_us = atomic_load(&s_last_loud_us);
-            if (touch_start_us && now_p - last_loud_us < TOUCH_LOUD_GUARD_US) touch_noisy = true;
-            const bool tp = touch_pressed();
-            if (tp) {
-                if (!touch_start_us) {
-                    touch_start_us = now_p;
-                    touch_noisy = false;
-                }
-                if (now_p - last_loud_us < TOUCH_LOUD_GUARD_US) touch_noisy = true;
-            } else if (touch_start_us) {
-                const int64_t held_us = now_p - touch_start_us;
-                touch_start_us = 0;
-                if (!touch_noisy && held_us >= TOUCH_TOGGLE_MIN_US &&
-                    held_us <= TOUCH_TOGGLE_MAX_US && !atomic_load(&s_talking)) {
-                    wake_toggle("touch");
-                }
-                touch_noisy = false;
-            }
         }
         const int freq = (peak >= 160 && crossings >= 2) ? (crossings * (SAMPLE_RATE / 2) + SCOPE_SAMPLES / 2) / SCOPE_SAMPLES : 0;
         float db = 20.0f * log10f((float)(peak > 1 ? peak : 1) / 32768.0f);
@@ -2073,20 +2231,108 @@ static void ui_task(void *arg) {
         vTaskDelay(1);  // yield; keeps IDLE fed
     }
 }
+#endif  // !CONFIG_FLOWMIC_BOARD_EPAPER_154
+
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+// Static status page for the 200x200 e-paper panel. Refresh only when state
+// changes, plus a 700 ms waveform tick while the mic is open; periodic full
+// refreshes clear partial-refresh ghosting.
+static void epaper_ui_task(void *arg) {
+    (void)arg;
+    if (!epaper_init()) {
+        ESP_LOGW(TAG, "epaper init failed; display disabled");
+        vTaskDelete(NULL);
+        return;
+    }
+    pwr_btn_ctx_t btn = {0};
+    char last_sig[96] = {0};
+    int64_t last_wave_us = 0;
+    uint32_t refresh_count = 0;
+    for (;;) {
+        const int64_t now = esp_timer_get_time();
+        const bool talking = atomic_load(&s_talking);
+        const bool ptt = atomic_load(&s_ptt);
+        const bool hf = atomic_load(&s_handsfree);
+        const bool wake_on = atomic_load(&s_wake_on);
+        const int battery = atomic_load(&s_battery);
+        const bool charging = atomic_load(&s_charging);
+        struct sockaddr_in tmp;
+        const bool linked = peer_get(&tmp, talking);
+        power_button_poll(&btn, now, talking);
+
+        char sig[96];
+        snprintf(sig, sizeof sig, "%d%d%d%d%d%d", talking ? 1 : 0, ptt ? 1 : 0, hf ? 1 : 0,
+                 wake_on ? 1 : 0, battery, linked ? 1 : 0);
+        const bool wave_tick = talking && now - last_wave_us >= 700 * 1000LL;
+        if (strcmp(sig, last_sig) == 0 && !wave_tick) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        snprintf(last_sig, sizeof last_sig, "%s", sig);
+        last_wave_us = now;
+
+        epaper_clear();
+        epaper_rect(3, 3, 197, 197, true);
+        epaper_text(10, 9, "FLOW MIC", 2, true);
+        char batt[32];
+        if (battery == 255) snprintf(batt, sizeof batt, "BAT --");
+        else snprintf(batt, sizeof batt, "BAT %d%%%s", battery, charging ? "+" : "");
+        epaper_text_right(191, 11, batt, 1, true);
+        epaper_fill_rect(8, 30, 192, 31, true);
+
+        const char *state = talking ? (hf ? "HANDS-FREE" : "MIC OPEN") : (ptt ? "PTT" : "STANDBY");
+        epaper_text(10, 40, state, 2, true);
+
+        epaper_rect(10, 68, 190, 122, true);
+        int16_t scope[256];
+        const uint32_t w = atomic_load_explicit(&s_ring_w, memory_order_acquire);
+        for (int i = 0; i < 256; i++) {
+            scope[i] = s_ring[(w - 256 + i) & (SCOPE_SAMPLES * 2 - 1)];
+        }
+        epaper_wave(scope, 256, 13, 72, 174, 46, true);
+
+        epaper_text(10, 132, wake_on ? "WAKE ON" : "WAKE OFF", 2, true);
+        epaper_text_right(190, 132, linked ? "LINKED" : "NO MAC", 2, true);
+        epaper_text(10, 154, linked ? "MAC READY" : "PAIR OVER USB", 2, true);
+
+        epaper_fill_rect(8, 175, 192, 176, true);
+        epaper_text(8, 179, "BOOT HOLD PTT TAP ENTER", 1, true);
+        epaper_text(8, 188, "PWR TAP WAKE BOTH 3S OFF", 1, true);
+
+        const bool full = (refresh_count == 0) || (refresh_count % 20 == 0);
+        epaper_present(full);
+        refresh_count++;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+#endif  // CONFIG_FLOWMIC_BOARD_EPAPER_154
 
 // ---------------------------------------------------------------- main
 
 void app_main(void) {
+    ESP_LOGI(TAG, "board: %s", BOARD_NAME);
     // Latch battery power first, before anything slow.
     gpio_set_direction(PIN_POWER_LATCH, GPIO_MODE_OUTPUT);
     gpio_set_level(PIN_POWER_LATCH, 1);
 
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+    const gpio_config_t inputs = {
+        .pin_bit_mask = (1ULL << PIN_BTN_PWR) | (1ULL << PIN_BTN_TALK),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&inputs));
+    // Power the ES8311 codec rail before probe; speaker PA stays disabled.
+    gpio_set_direction(PIN_AUDIO_PWR, GPIO_MODE_OUTPUT);
+    gpio_set_level(PIN_AUDIO_PWR, 0);
+#else
     const gpio_config_t inputs = {
         .pin_bit_mask = (1ULL << PIN_BTN_PWR) | (1ULL << PIN_BTN_TALK) | (1ULL << PIN_BTN_ENTER) | (1ULL << PIN_CHARGING),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&inputs));
+#endif
     gpio_set_direction(PIN_SPK_PA, GPIO_MODE_OUTPUT);
     gpio_set_level(PIN_SPK_PA, 0);  // speaker amp unused
 
@@ -2107,7 +2353,9 @@ void app_main(void) {
         abort();
     }
 
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
     lcd_init();
+#endif
 
     i2c_master_bus_handle_t i2c;
     const i2c_master_bus_config_t i2c_cfg = {
@@ -2120,7 +2368,9 @@ void app_main(void) {
     };
     ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_cfg, &i2c));
     mic_init(i2c);
-    touch_init(i2c);
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
+    const bool touch_ok = touch_init(i2c);
+#endif
 
     wifi_init();
     // Fresh per-boot nonce; filled after Wi-Fi init so the RNG has true entropy.
@@ -2138,6 +2388,11 @@ void app_main(void) {
 
     xTaskCreate(net_task, "net", 12288, NULL, 5, NULL);  // ECDSA handshake needs stack headroom
     xTaskCreatePinnedToCore(audio_task, "audio", 6144, NULL, 6, NULL, 1);
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+    xTaskCreatePinnedToCore(epaper_ui_task, "ui", 6144, NULL, 3, NULL, 0);
+#else
     xTaskCreatePinnedToCore(ui_task, "ui", 8192, NULL, 3, NULL, 0);
+    if (touch_ok) xTaskCreatePinnedToCore(touch_task, "touch", 4096, NULL, 4, NULL, 0);
+#endif
     xTaskCreate(battery_task, "battery", 3072, NULL, 2, NULL);
 }

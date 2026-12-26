@@ -1,8 +1,12 @@
 # Flow Mic protocol v4
 
-Flow Mic streams mono 48 kHz s16le microphone audio over UDP port **47800** and advertises
-`_flowmic._udp.local` (host `flowmic.local`). Only the paired computer can authenticate to the
-device, and all audio/command packets are encrypted and authenticated end to end.
+Flow Mic streams mono 48 kHz s16le microphone audio over UDP port **47800** per device and
+advertises `_flowmic._udp.local` with a unique hostname `flowmic-<fp8>.local` (first 8 hex chars
+of SHA-256 of `dev_pub`; legacy firmware used `flowmic.local`). TXT records advertise
+`board=touch_lcd_154|epaper_154` and `proto=4`. Only the paired computer can authenticate to a
+device, and all audio/command packets are encrypted and authenticated end to end. A Mac receiver
+can run independent protocol-v4 sessions with multiple paired devices at once, mixing their audio
+into one virtual input; the wire protocol is unchanged per device.
 
 ## Trust model and keys
 
@@ -14,19 +18,22 @@ device, and all audio/command packets are encrypted and authenticated end to end
   key in NVS (`mac_pub`, `mac_paired=1`; replaces any previous computer) and immediately clears
   any active audio session so the previous computer stops receiving audio. The device replies
   `FLOWMIC_PAIR_OK <hex(dev_pub)>`; `scripts/pair-device.sh` stores `dev_pub` in
-  `~/.config/flowmic/device_pub` (mode 0600). Both pins are established out-of-band over USB:
-  there is no trust-on-first-use over Wi-Fi and no shared secret. Unpaired devices reject
-  every `SUBSCRIBE`.
+  `~/.config/flowmic/devices/<id>/device_pub` (mode 0600), where `<id>` = first 8 hex chars of
+  SHA-256 of `dev_pub`, plus a `host` (default `flowmic-<id>.local`) and optional `board`.
+  Legacy `~/.config/flowmic/device_pub` (host `flowmic.local`) is still loaded when not a duplicate.
+  Both pins are established out-of-band over USB: there is no trust-on-first-use over Wi-Fi and no
+  shared secret. Unpaired devices reject every `SUBSCRIBE`.
 - **No computer secrets on the device:** the device stores only its own private key, the
   computer's **public** key, and Wi-Fi credentials (required to remember networks). There is no
   PSK or other shared secret in firmware or NVS. Plugging the device into another Mac lets that
   Mac pair it over USB (replacing the pin) without exposing this computer's key or data.
-- **Ephemeral ECDH (forward secrecy):** the receiver generates a per-process ephemeral
-  P-256 keypair `mac_eph` in RAM; the device generates a per-boot ephemeral P-256 keypair
-  `dev_eph` in RAM. Session key = `HKDF-SHA256(ikm = ECDH(mac_eph_priv, dev_eph_pub),
-  salt = client_nonce || device_nonce, info = "flowmic v4 session")` → 32 bytes. Static
-  identities sign the ephemeral public keys and nonces, so an attacker cannot MITM the
-  handshake or decrypt captured traffic later from long-term keys.
+- **Ephemeral ECDH (forward secrecy):** the receiver generates a fresh ephemeral P-256 keypair
+  `mac_eph` and `client_nonce` per device session in RAM; the device generates a per-boot
+  ephemeral P-256 keypair `dev_eph` in RAM. Session key = `HKDF-SHA256(ikm =
+  ECDH(mac_eph_priv, dev_eph_pub), salt = client_nonce || device_nonce,
+  info = "flowmic v4 session")` → 32 bytes. Static identities sign the ephemeral public keys and
+  nonces, so an attacker cannot MITM the handshake or decrypt captured traffic later from
+  long-term keys. Different devices never share a session key.
 - **Transport:** Wi-Fi WPA2 or better is enforced (`authmode >= WPA2_PSK`, password 8–63
   chars, PMF capable); the UDP payload is encrypted regardless of LAN access. The device only
   sends audio to the last authenticated peer.
@@ -49,7 +56,7 @@ Common 12-byte header:
 | offset | size | field |
 |---|---|---|
 | 0 | 12 | header, type 1, flags 0, seq = subscribe seq |
-| 12 | 16 | `client_nonce` (random per receiver process) |
+| 12 | 16 | `client_nonce` (random per receiver device session) |
 | 28 | 65 | `mac_eph_pub` (ephemeral P-256 public key, uncompressed) |
 | 93 | 65 | `mac_pub` (static computer identity public key) |
 | 158 | 72 | `sig_mac` = ECDSA-SHA256 over `"FMICHELLO4" ‖ header ‖ client_nonce ‖ mac_eph_pub ‖ mac_pub` |
@@ -86,9 +93,11 @@ Receiver verification:
    key from `client_nonce ‖ device_nonce`.
 3. Verify the GCM tag over the AAD before touching other fields.
 4. Verify `dev_pub` is on P-256 and `sig_dev` verifies the transcript; then require
-   `dev_pub` equals the USB-pinned `~/.config/flowmic/device_pub` (constant-time).
+   `dev_pub` equals that session's USB-pinned `devices/<id>/device_pub` (or legacy
+   `~/.config/flowmic/device_pub`) in constant time.
 5. Reset sequence state on a new `device_nonce`; accept a duplicate ACK only if its `seq` is
-   strictly newer. The session key is only used after all checks pass.
+   strictly newer. The session key is only used after all checks pass. A new session for one
+   device resets/ends only that device's talk; other paired devices keep their sessions.
 
 ### 3. AUDIO (device → Mac), 988 bytes
 
@@ -100,21 +109,23 @@ must be strictly newer (replays dropped).
 ### 4. ENTER (device → Mac), 28 bytes
 
 Header 12 (type 4, seq = enter seq) ‖ GCM tag 16 (empty plaintext; IV = `gcm_iv('A','E', seq)`;
-AAD = header). Sent when right PLUS is tapped while **not** recording during an authenticated
-session; with no peer/session the device sends nothing. Receiver requires a valid tag and
-strictly newer enter seq, then synthesizes a Return key tap (keycode 36). If a dictation
-session is still active, the Return is queued until Fn is released plus `FLOWMIC_ENTER_DELAY`
-(default 0.4 s). Missing Accessibility logs `enter key: Accessibility permission missing`.
+AAD = header). Sent when Touch-LCD right PLUS is tapped (or ePaper BOOT is tapped <250 ms) while
+**not** recording during an authenticated session; with no peer/session the device sends nothing.
+Receiver requires a valid tag and strictly newer enter seq, then synthesizes a Return key tap
+(keycode 36). If a dictation session is still active, the Return is queued until Fn is released
+plus `FLOWMIC_ENTER_DELAY` (default 0.4 s). If any paired device has an active talk, ENTER is
+treated as cancel. Missing Accessibility logs `enter key: Accessibility permission missing`.
 
 ### 5. CANCEL (device → Mac), 28 bytes
 
 Header 12 (type 5, seq = cancel seq) ‖ GCM tag 16 (empty plaintext; IV = `gcm_iv('A','X', seq)`;
-AAD = header). Sent when right PLUS is tapped while recording (hold-to-talk, hands-free, or
-wake session). The device stops streaming immediately (next AUDIO carries `FLAG_END`; a held
-talk button is ignored until release). Receiver requires a valid tag and strictly newer cancel
-seq, clears any queued Return, taps Escape (keycode 53) to cancel Wispr Flow's recording, and
-releases Fn / hands-free (`cancel (Escape)`). Safety net: ENTER arriving while a talk is active
-is treated as cancel.
+AAD = header). Sent when Touch-LCD right PLUS is tapped while recording (hold-to-talk, hands-free,
+or wake session) or ePaper BOOT is tapped <250 ms while recording. The device stops streaming
+immediately (next AUDIO carries `FLAG_END`; a held talk button is ignored until release). Receiver
+requires a valid tag and strictly newer cancel seq, clears any queued Return, stops all active
+peer-device talkers, taps Escape (keycode 53) to cancel Wispr Flow's recording, and releases Fn /
+hands-free (`cancel (Escape)`). Safety net: ENTER arriving while a talk is active is treated as
+cancel.
 
 **IV uniqueness:** prefixes are `'A','C'` = ACK, `'A','U'` = audio, `'A','E'` = enter,
 `'A','X'` = cancel; each stream has its own sequence. This prevents GCM nonce reuse. The
@@ -138,17 +149,20 @@ Trusted USB serial console commands (no Wi-Fi password is compiled into firmware
 - Device NVS `"flowmic"`: `dev_priv` (device private key), `mac_pub` (public), `mac_paired`,
   wake-word setting. No computer private key or shared secret.
 - Device NVS `"wifi"`: SSID/password (required to remember networks). Not in firmware.
-- Mac `~/.config/flowmic` (0700; files 0600): `mac_key` (private), `device_pub` (pinned
-  public), transient `wifi_networks` pending queue (deleted after USB provisioning), and transient
-  `input_restore_uid` fallback UID (deleted when the system input is restored). No PSK.
+- Mac `~/.config/flowmic` (0700; files 0600): `mac_key` (private), `devices/<id>/device_pub`
+  (pinned public keys, one per paired device; `devices/` and subdirectories 0700), optional public
+  `devices/<id>/host` and `board`, legacy `device_pub`, transient `wifi_networks` pending queue
+  (deleted after USB provisioning), and transient `input_restore_uid` fallback UID (deleted when
+  the system input is restored). No PSK.
 
 ## Reset and re-pairing
 
-- `./scripts/flash-firmware.sh --erase` erases flash (Wi-Fi, pairing, device identity), then
-  re-provisions Wi-Fi. Delete `~/.config/flowmic/device_pub` if this Mac previously paired
-  with the device; install the receiver, run `./scripts/pair-device.sh`, then restart the
-  receiver if needed. Another Mac can pair the same device over USB without reading any data
-  from the old Mac; its `FLOWMIC_PAIR` replaces the computer pin, and `pair-device.sh` saves
-  the device key locally.
-- Changing `mac_key` requires pairing again; changing `device_pub` or erasing the device
-  requires `./scripts/pair-device.sh`.
+- `./scripts/flash-firmware.sh --board <touch-lcd|epaper> --erase` erases that device's flash
+  (Wi-Fi, pairing, device identity), then re-provisions Wi-Fi. Delete that device's
+  `~/.config/flowmic/devices/<id>/` directory (or legacy `~/.config/flowmic/device_pub`) if this
+  Mac previously paired with it; install the receiver, run `./scripts/pair-device.sh --board ...`,
+  then restart the receiver if needed. Another Mac can pair the same device over USB without
+  reading any data from the old Mac; its `FLOWMIC_PAIR` replaces the computer pin, and
+  `pair-device.sh` saves the device key locally. Other paired devices on this Mac are unaffected.
+- Changing `mac_key` requires pairing every device again; changing a device pin or erasing a
+  device requires `./scripts/pair-device.sh` for that device.

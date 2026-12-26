@@ -1,31 +1,36 @@
 # Flow Mic
 
-Turns a **Waveshare ESP32-S3-Touch-LCD-1.54** into a wireless push-to-talk microphone for a Mac.
-It also works as a remote button for [Wispr Flow](https://wisprflow.ai).
+Turns either supported Waveshare board into a wireless push-to-talk microphone for a Mac:
 
-- Hold the left **BOOT** button on the device: it streams its microphones over Wi-Fi, and the Mac
-  sees the audio as a normal input device called **Flow Mic**.
-- With Wispr Flow running, holding BOOT also holds Wispr's push-to-talk key (Fn). Release to paste
-  the text. Double-click for Wispr's hands-free mode, then click once to stop.
-- Tap the right **PLUS** button to press Return (Enter/submit) on the Mac; say **"hey rick"**
-  (when enabled) for hands-free wake dictation.
+- **Waveshare ESP32-S3-Touch-LCD-1.54** — 240×240 touch LCD, ES7210 dual-mic ADC, three buttons.
+- **Waveshare ESP32-S3-ePaper-1.54 V2** — 200×200 e-paper, ES8311 mic codec, BOOT + PWR buttons.
+
+A single Mac receiver can pair and connect to **multiple devices at once**; all of them play into
+the same existing **Flow Mic** virtual input. It also works as a remote button for
+[Wispr Flow](https://wisprflow.ai).
+
+- Hold talk on the device (left **BOOT** on Touch-LCD; **BOOT** ≥250 ms on ePaper): it streams its
+  microphone over Wi-Fi, and the Mac sees the audio as a normal input device called **Flow Mic**.
+- With Wispr Flow running, holding talk also holds Wispr's push-to-talk key (Fn). Release to paste
+  the text. Wake phrase **"hey rick"** (when enabled) opens hands-free dictation.
+- A short press submits or cancels (**PLUS** on Touch-LCD; **BOOT** tap on ePaper).
 - It runs on the device's battery and needs no cable once flashed.
 
 ```mermaid
 flowchart LR
-    subgraph Device["Waveshare ESP32-S3 (firmware/)"]
-        B["Buttons: left BOOT talk, right PLUS Enter"] --> A[ES7210 mics]
-        A -->|48 kHz mono, 10 ms UDP packets| W[Wi-Fi]
-        B -.->|ENTER packet| W
+    subgraph Devices["Paired devices (1..N)"]
+        B["Touch-LCD: BOOT/PLUS; ePaper V2: BOOT/PWR"] --> A["ES7210 / ES8311 mic"]
+        A -->|"48 kHz mono, 10 ms UDP packets"| W[Wi-Fi]
+        B -.->|"ENTER / CANCEL packets"| W
     end
     subgraph Mac
-        R["flowmic receiver (mac/receiver)"] -->|audio| F["Flow Mic Feed (hidden output)"]
+        R["flowmic receiver (one session per paired device)"] -->|mixed audio| F["Flow Mic Feed (hidden output)"]
         F -->|loopback| M["Flow Mic (input device)"]
         R -->|Fn key events| X[Wispr Flow]
-        R -->|Return key| Y[focused app]
+        R -->|Return / Escape keys| Y[focused app]
         M --> X
     end
-    W <-->|"UDP 47800, Mac subscribes via flowmic.local (mDNS)"| R
+    W <-->|"UDP 47800, Mac subscribes via flowmic-<id>.local (mDNS)"| R
 ```
 
 The Mac always opens the connection, so this works even with the macOS firewall set to "block all
@@ -35,11 +40,16 @@ incoming connections".
 
 | What | Notes |
 |---|---|
-| Waveshare ESP32-S3-Touch-LCD-1.54 | Other boards need different pins (see `firmware/main/main.c`) |
+| Waveshare ESP32-S3-Touch-LCD-1.54 | 16MB flash, 240×240 LCD + touch, ES7210 dual-mic (select `--board touch-lcd`) |
+| Waveshare ESP32-S3-ePaper-1.54 V2 | 8MB flash, 200×200 e-paper, ES8311 mic (select `--board epaper`) |
 | A Mac (Apple Silicon or Intel) | Tested on macOS 26+; needs Command Line Tools (`xcode-select --install`), Xcode not needed |
 | 2.4 GHz Wi-Fi | The ESP32-S3 has no 5 GHz radio. The Mac and the device must be on the same LAN, with no client isolation |
 | ESP-IDF v5.5.7 | Espressif's official SDK (firmware requires ≥5.5, <5.6); installed below |
-| Wispr Flow (optional) | Any app can use the "Flow Mic" input. Wispr just also gets the button |
+| Wispr Flow (optional) | Any app can use the "Flow Mic" input. Wispr just also gets the buttons |
+
+Only these two physical boards are supported. The board choice is compile-time
+(`CONFIG_FLOWMIC_BOARD_*`); the flash helper refuses to write a 16MB Touch-LCD image to an 8MB
+ePaper board (and vice versa).
 
 ## Install
 
@@ -56,10 +66,10 @@ Fresh device (or one you wiped)? From a clean machine, the whole path is below. 
 git clone https://github.com/bauti-defi/flow-mic.git
 cd flow-mic
 ./scripts/setup-wifi.sh                 # queues Wi-Fi in ~/.config/flowmic (outside repo)
-./scripts/flash-firmware.sh --erase     # --erase wipes the device, flashes, and provisions Wi-Fi over USB
+./scripts/flash-firmware.sh --board touch-lcd --erase   # or --board epaper; wipes, flashes, provisions Wi-Fi
 ./mac/driver/build.sh && ./mac/driver/install.sh
 ./mac/install-receiver.sh               # installs the login agent (mac_key is created on first pair)
-./scripts/pair-device.sh                # trusted USB pairing: pins computer key on device and device key on Mac
+./scripts/pair-device.sh --board touch-lcd              # or --board epaper; repeat per device, passing the port when multiple are connected
 ```
 
 The firmware contains **no secrets** (no PSK or Wi-Fi password compiled in) and can be rebuilt by
@@ -80,14 +90,18 @@ cd esp-idf && ./install.sh esp32s3
 ### 2. Back up the factory firmware (recommended)
 
 Plug the device in over USB-C and find its port with `ls /dev/cu.usbmodem*`.
+Use the board's flash size: **16MB** (`0x1000000`) for Touch-LCD, **8MB** (`0x800000`) for ePaper V2.
 
 ```sh
 . ~/esp/esp-idf/export.sh
-esptool.py --chip esp32s3 -p /dev/cu.usbmodemXXXX read_flash 0 0x1000000 ~/waveshare-factory-backup.bin
+# Touch-LCD-1.54 (16MB):
+esptool.py --chip esp32s3 -p /dev/cu.usbmodemXXXX read_flash 0 0x1000000 ~/waveshare-touch-factory-backup.bin
+# ePaper-1.54 V2 (8MB):
+esptool.py --chip esp32s3 -p /dev/cu.usbmodemXXXX read_flash 0 0x800000 ~/waveshare-epaper-factory-backup.bin
 ```
 
 To restore the original firmware later:
-`esptool.py --chip esp32s3 -p /dev/cu.usbmodemXXXX write_flash 0 ~/waveshare-factory-backup.bin`.
+`esptool.py --chip esp32s3 -p /dev/cu.usbmodemXXXX write_flash 0 ~/waveshare-<board>-factory-backup.bin`.
 
 ### 3. Wi-Fi credentials
 
@@ -112,30 +126,37 @@ the new one is merged into NVS.
 
 ### 4. Build and flash the firmware
 
-The helper script handles ESP-IDF loading, port detection and (optionally) wiping the device:
+`--board` is required so the helper never guesses which pinout/flash-size image to write. Each
+board builds in its own directory (`firmware/build/touch-lcd` or `firmware/build/epaper`) with its
+own sdkconfig, and the script verifies the port reports the expected flash size before flashing.
 
 ```sh
-./scripts/flash-firmware.sh                  # build, flash, provision queued Wi-Fi if any
-./scripts/flash-firmware.sh --erase          # wipe flash first (new/blank or factory reset), then provision Wi-Fi
-./scripts/flash-firmware.sh /dev/cu.usbmodemXXXX   # pick the port explicitly
+./scripts/flash-firmware.sh --board touch-lcd              # build Touch-LCD, flash, provision queued Wi-Fi
+./scripts/flash-firmware.sh --board epaper                 # build ePaper V2, flash, provision queued Wi-Fi
+./scripts/flash-firmware.sh --board touch-lcd --erase      # wipe flash first (new/blank or factory reset)
+./scripts/flash-firmware.sh --board epaper --port /dev/cu.usbmodemXXXX   # explicit port when several are connected
 ```
 
 If you flash directly with `idf.py`, run `./scripts/provision-wifi.sh <serial-port>` afterwards to
-send any queued Wi-Fi credentials to the device.
-
-Or run ESP-IDF directly:
+send any queued Wi-Fi credentials to the device. Or run ESP-IDF directly per board:
 
 ```sh
 cd firmware
 . ~/esp/esp-idf/export.sh
-idf.py set-target esp32s3   # only needed on a fresh checkout without firmware/sdkconfig
-idf.py build
-idf.py -p /dev/cu.usbmodemXXXX flash
+# Touch-LCD (16MB):
+SDKCONFIG_DEFAULTS="sdkconfig.defaults;boards/touch_lcd.defaults" \
+  idf.py -B build/touch-lcd -DSDKCONFIG=build/touch-lcd/sdkconfig -DIDF_TARGET=esp32s3 build
+idf.py -B build/touch-lcd -DSDKCONFIG=build/touch-lcd/sdkconfig -p /dev/cu.usbmodemXXXX flash
+# ePaper V2 (8MB):
+SDKCONFIG_DEFAULTS="sdkconfig.defaults;boards/epaper.defaults" \
+  idf.py -B build/epaper -DSDKCONFIG=build/epaper/sdkconfig -DIDF_TARGET=esp32s3 build
+idf.py -B build/epaper -DSDKCONFIG=build/epaper/sdkconfig -p /dev/cu.usbmodemXXXX flash
 ```
 
-To watch the device log, run `idf.py -p /dev/cu.usbmodemXXXX monitor` (Ctrl-] exits). Opening the
-serial port resets the board. If you flash over a previously built firmware and changed
-`sdkconfig.defaults`, delete `firmware/sdkconfig` so the defaults are applied again.
+To watch the device log, run `idf.py -B build/<board> -DSDKCONFIG=build/<board>/sdkconfig -p /dev/cu.usbmodemXXXX monitor`
+(Ctrl-] exits). Opening the serial port resets the board. Board selection is stored in the
+per-board sdkconfig; if you change `boards/*.defaults`, remove `firmware/build/<board>` so the
+defaults are applied again.
 
 Firmware and receiver speak protocol v4 only (USB-pinned identities + ephemeral ECDH); they are
 not compatible with v3. Update and reflash both together.
@@ -161,20 +182,37 @@ This builds `mac/receiver/main.swift` and installs it as a login agent (`com.flo
 which starts at login and restarts if it crashes. Logs go to `~/Library/Logs/flowmic.log`.
 
 On first run or pairing it creates `~/.config/flowmic/mac_key` (the computer's P-256 identity key,
-mode 0600). The receiver logs a fatal error and exits until a device is paired
-and `~/.config/flowmic/device_pub` exists; run `./scripts/pair-device.sh` with the device plugged in
-over USB after installing the receiver (it writes both pins, then restarts the receiver agent):
+mode 0600). The receiver logs a fatal error and exits until at least one device is paired.
+Run `./scripts/pair-device.sh` with each device plugged in over USB after installing the receiver
+(it writes both pins, then restarts the receiver agent):
 
 ```sh
-./scripts/pair-device.sh                 # auto-detects one USB serial port
-./scripts/pair-device.sh /dev/cu.usbmodemXXXX
+./scripts/pair-device.sh --board touch-lcd                       # auto-detects one USB serial port
+./scripts/pair-device.sh --board epaper --port /dev/cu.usbmodemXXXX   # explicit port when several are connected
 ```
 
 Pairing sends `FLOWMIC_PAIR <hex(mac_pub)>` over trusted USB; the device pins your computer's public
-key and returns its own public key, which the script saves to
-`~/.config/flowmic/device_pub`. No computer private key or shared secret is stored on the device.
-Re-running the script re-pairs the same computer (e.g. after `--erase` or a new device identity), and
-another Mac can pair the device over USB without extracting anything from this Mac.
+key and returns its own public key. The script saves each device under
+`~/.config/flowmic/devices/<id>/` (mode 0700, files 0600), where `<id>` is the first 8 hex chars of
+SHA-256 of the device public key — the same suffix the firmware uses in its mDNS hostname
+`flowmic-<id>.local`:
+
+- `device_pub` — the pinned 65-byte device public key
+- `host` — default `flowmic-<id>.local` (override with `--host <name-or-ip>`, e.g. across subnets)
+- `board` — optional metadata saved when `--board` is passed
+
+The receiver loads **all** directories in `devices/` (up to 8 paired devices; more is fatal at
+startup) and runs one concurrent session per device, mixing their audio into the single **Flow
+Mic** virtual input. It also still reads a legacy `~/.config/flowmic/device_pub` (host
+`flowmic.local` or `FLOWMIC_HOST`) when it is not a duplicate of a device in `devices/`, so an
+existing single-device setup keeps working without re-pairing.
+No computer private key or shared secret is stored on any device. Re-running the script re-pairs
+the same computer for that device (e.g. after `--erase` or a new device identity), and another Mac
+can pair a device over USB without extracting anything from this Mac.
+
+To move a paired device to a different address, edit its `devices/<id>/host` file (or pair again
+with `--host`). `FLOWMIC_HOST` still overrides the single legacy device, or the only loaded device,
+when set on the receiver.
 
 On first run, macOS asks for two permissions:
 
@@ -195,15 +233,22 @@ new identity and requires granting again.
 
 ### 7. Wispr Flow
 
-- Settings → Microphone → **Auto-detect**. The receiver switches the macOS default input to
-  **Flow Mic** when the device authenticates/connects and restores the previous default after 8 s
-  without device packets or when the receiver stops, so auto-detect follows the device on and off.
+- Settings → Microphone → **Auto-detect**. The receiver switches the macOS default input to **Flow Mic** when any
+  authenticated device connects and restores the previous default after 8 s without authenticated
+  packets from any device or when the receiver stops, so auto-detect follows the devices on and off.
 - Keep the push-to-talk shortcut at its default (**Fn**).
+- **Multiple devices:** all paired devices feed the same Flow Mic input. Fn is held while at least
+  one device is talking/hands-free and released once the last one ends; concurrent talkers are
+  mixed. A CANCEL from any device cancels the shared recording and Escape is tapped once. An ENTER
+  during any active talk is treated as cancel; otherwise it taps Return (queued if a dictation
+  session is still finishing).
 
 To use the device as a plain microphone without Wispr, run the receiver with
 `FLOWMIC_PTT_KEY=none`; Fn is then never pressed (the right PLUS button still sends Return).
 
 ## Using it
+
+### Touch-LCD-1.54
 
 | Action | Effect |
 |---|---|
@@ -213,8 +258,8 @@ To use the device as a plain microphone without Wispr, run the receiver with
 | Tap **right PLUS** while recording | Cancel the recording: stops the stream (PTT, hands-free, or wake session) and the receiver taps **Escape** to cancel Wispr Flow's active recording, then releases Fn. Authenticated; requires Accessibility permission |
 | Tap **right PLUS** while idle | Tap Enter on the Mac (submit / newline in the focused app). Authenticated; requires Accessibility permission. If a dictation session is still active (or just ended), the Return is deferred until Fn is released plus `FLOWMIC_ENTER_DELAY` (default 0.4 s) so Wispr Flow finishes pasting first |
 | Say **"hey rick"** (when `HEY RICK ON`) | Hands-free dictation that stops itself after ~1.5 s of silence (25 s max) |
-| Press and hold screen ~0.4 s (toggle on release) or short-press **middle PWR** (while idle) | Toggle wake word `HEY RICK ON` / `HEY RICK OFF` (persisted in NVS) |
-| Hold **middle PWR** 3 s | Power off (on battery) |
+| Press and hold screen ~0.4 s (350–1200 ms, toggles on release) or short-press **middle PWR** (while idle) | Toggle wake word `HEY RICK ON` / `HEY RICK OFF` (persisted in NVS) |
+| Hold **BOOT + PWR** together 3 s | Power off (on battery). If USB power remains, the latch restores after both buttons are released |
 | Press **middle PWR** | Power on |
 
 The screen is a green phosphor CRT scope: live waveform with fading trails, grid and centreline,
@@ -239,6 +284,28 @@ and a dim `STANDBY` footer, plus the link state:
 (button held without a Mac), or `LINK DOWN`. With the mic open but no audio it shows a faint idle
 sine and `--- HZ`.
 
+### ePaper-1.54 V2
+
+The 200×200 e-paper is a static status page with partial refreshes on state changes (full refresh
+every 20 updates to limit ghosting): `FLOW MIC` header with battery percent (`BAT --` when
+unknown), central state (`STANDBY`, `MIC OPEN`, `PTT`, `HANDS-FREE`), waveform while talking,
+`WAKE ON` / `WAKE OFF`, `LINKED` / `NO MAC`, and button hints. The board has no touch panel and
+no charger-status GPIO, so charging state is not shown. It uses the ES8311 mic codec and the
+same wake-word detector (8MB PSRAM).
+
+| Action | Effect |
+|---|---|
+| Hold **BOOT** ≥250 ms | Push-to-talk: stream while held; release ends. A move that starts as a tap and stays down becomes PTT once it passes 250 ms |
+| Tap **BOOT** <250 ms while idle | Press Return (Enter/submit) on the Mac |
+| Tap **BOOT** <250 ms while recording | Cancel: stops the stream and the receiver taps **Escape**, then releases Fn |
+| Short-press **PWR** while idle | Toggle wake word `WAKE ON` / `WAKE OFF` (persisted in NVS) |
+| Hold **BOOT + PWR** together 3 s | Power off (on battery); the latch restores after release if USB power remains |
+| Press **PWR** | Power on |
+| Say **"hey rick"** (when `WAKE ON`) | Hands-free dictation that stops itself after ~1.5 s of silence (25 s max) |
+
+Double-click hands-free latching is disabled on the ePaper board (no touch panel); push-to-talk and
+the wake-word hands-free path remain available.
+
 ## Wake word: "hey rick"
 
 The firmware listens locally for the wake phrase **"hey rick"** using a small CNN running on the
@@ -248,9 +315,10 @@ hands-free mode (so Wispr Flow starts, pastes on the auto-stop) and the device c
 itself after ~1.5 s of silence. Detection runs locally while idle; a trigger only opens the mic
 when an authenticated receiver session exists (the session is re-checked before streaming).
 
-- **Toggle on/off:** press and hold the screen for ~0.4 s (toggle on release) or short-press
-  middle PWR while idle. The footer badge shows
-  `HEY RICK ON` (inverse) or `HEY RICK OFF`; the choice persists in NVS. Default is ON
+- **Toggle on/off:** on Touch-LCD, press and hold the screen for ~0.4 s (350–1200 ms; toggles on
+  release) or short-press middle PWR while idle. On ePaper V2, short-press PWR while idle (no touch
+  panel). The screen shows `HEY RICK ON` / `HEY RICK OFF` (Touch-LCD footer) or `WAKE ON` /
+  `WAKE OFF` (ePaper page); the choice persists in NVS. Default is ON
   (`FLOWMIC_WAKE_WORD_DEFAULT` in `menuconfig`); erasing NVS resets it to on. Boards that saved the
   temporary OFF default are switched on once by the `wake_default_v3` NVS migration; later toggles
   persist normally.
@@ -269,13 +337,14 @@ when an authenticated receiver session exists (the session is re-checked before 
   `wake candidate rejected (... active N; reason)` for candidates that passed the model score but
   failed the activity, peak, or peer/session check. Button push-to-talk still works normally at
   any time.
-  The screen toggle requires a deliberate 350–1200 ms press (toggle on release), ignores the first
-  1.2 s after boot, and ignores contacts during/just after loud audio. This replaces the old
-  two-poll "any tap" behavior after serial logged an unexpected touch toggle during loud TTS
-  playback (`wake word: enabled (touch)`); the cause is unconfirmed (spurious touch event,
-  acoustic/vibration coupling, or external handling). The new press-and-hold gesture and
-  loud-audio guard are implemented but not yet confirmed physically. A short middle-PWR press
-  still toggles immediately.
+  The Touch-LCD screen toggle requires a deliberate 350–1200 ms press (toggle on release), ignores
+  the first 1.2 s after boot, and ignores contacts during/just after loud audio. A dedicated 20 ms
+  touch task reads the CST816S independently of the LCD frame rate, I2C read errors are not treated
+  as a release, and the loud-audio guard is checked at press start (500 ms window). Serial logs
+  `touch toggle: held N ms` on acceptance and `touch rejected: N ms (loud guard|too short|too long|
+  talking)` on rejection. Short-press middle PWR on Touch-LCD or PWR on ePaper toggles immediately.
+  Physical confirmation of the revised touch gesture and of all ePaper hardware behaviour is still
+  pending; the ePaper firmware has been built, flashed and verified to boot its panel/codec/mDNS.
 - **Limitations (experimental):** the model is trained from synthetic macOS TTS voices plus
   augmentation. At the current 0.50 / N=1 operating point, `eval_ref.py` measures recall 102/102
   (1.0000), 227 false triggers over 928.3 s of synthetic negative streams (~880 false
@@ -306,48 +375,61 @@ when an authenticated receiver session exists (the session is re-checked before 
   `firmware/main/wakeword_model.h` (needs macOS `say` and Python with `numpy`/`torch`). See
   `tools/wakeword/README.md`.
 
-## Using another board
+## Boards and ports
 
-The firmware defaults to the Waveshare ESP32-S3-Touch-LCD-1.54 pinout. To port it:
+Only two boards are supported; choose one at build time with `CONFIG_FLOWMIC_BOARD_*` (and
+`scripts/flash-firmware.sh --board <touch-lcd|epaper>`). The Kconfig **Flow Mic board configuration**
+menu still exposes every pin and battery ADC channel for custom carriers.
 
-1. Run `idf.py menuconfig` → **Flow Mic board configuration** (`CONFIG_FLOWMIC_PIN_*` plus
-   `CONFIG_FLOWMIC_BAT_ADC_CHANNEL`) and set the GPIOs (and the battery ADC channel) for your
-   board. Defaults:
+| Signal | Touch-LCD-1.54 | ePaper-1.54 V2 |
+|---|---|---|
+| Power latch | GPIO 2 | GPIO 17 |
+| Battery ADC | GPIO 1 / ADC1_CH0, ×3 divider | GPIO 4 / ADC1_CH3, ×2 divider |
+| Charging (active low) | GPIO 3 | not wired (`-1`) |
+| PWR button | GPIO 5 | GPIO 18 |
+| PLUS/Enter button | GPIO 4 | not wired (`-1`; BOOT tap) |
+| BOOT talk button | GPIO 0 | GPIO 0 |
+| I2C SDA / SCL | GPIO 42 / 41 | GPIO 47 / 48 |
+| I2S MCLK / BCLK / WS / DIN | GPIO 8 / 9 / 10 / 11 | GPIO 14 / 15 / 38 / 16 |
+| Audio codec | ES7210 dual-mic ADC | ES8311 mic codec (`0x30`), audio power GPIO 42 active-low |
+| Speaker PA | GPIO 7 | GPIO 46 (held off) |
+| Display | ST7789 240×240 SPI LCD | 200×200 e-paper SPI2: CS 11, DC 10, RST 9, BUSY 8, SCLK 12, MOSI 13, power GPIO 6 active-low |
+| Touch panel | CST816S on I2C, INT 48, RST 47 | none (`-1`) |
 
-   | Signal | GPIO | Signal | GPIO |
-   |---|---|---|---|
-   | Power latch | 2 | I2S MCLK | 8 |
-   | Battery ADC (ADC1_CH0) | 1 | I2S BCLK | 9 |
-   | Charging (active low) | 3 | I2S WS | 10 |
-   | PWR button (middle) | 5 | I2S DIN | 11 |
-   | PLUS/Enter button (right) | 4 | Speaker PA | 7 |
-   | BOOT talk button (left) | 0 | LCD CS | 21 |
-   | I2C SDA | 42 | LCD MOSI | 39 |
-   | I2C SCL | 41 | LCD CLK | 38 |
-   | LCD DC | 45 | LCD RST | 40 |
-   | LCD BL | 46 | Touch RST | 47 |
-   | Touch INT | 48 (unused) | | |
+Hardware assumptions in `firmware/main/main.c`:
 
-2. Hardware assumptions in `firmware/main/main.c`: an ES7210 I2S microphone ADC on I2C (the two mics
-   are mixed to mono), an ST7789 240×240 SPI LCD, three active-low buttons (left BOOT = talk,
-   right PLUS = Enter/submit, middle PWR = power + wake toggle), a CST816S capacitive touch panel
-   on the shared I2C bus (~0.4 s press toggles the wake word), a charging-status input, and a Li-ion
-   battery on a 1/3 divider on ADC1. If your board has a different mic codec, display, or divider
-   ratio, adapt `mic_init()`, `lcd_init()`, `touch_init()`, and `battery_task()`.
-3. The mDNS name defaults to `flowmic.local`. If you run several devices on one LAN, change
-   **mDNS hostname** in `menuconfig` and start the Mac receiver with `FLOWMIC_HOST=<host>.local`
-   (or pass `FLOWMIC_HOST=<ip>` to `mac/install-receiver.sh` when mDNS is blocked across subnets).
-   Wake-word buffers need PSRAM (`CONFIG_SPIRAM=y` in `sdkconfig.defaults`; the Waveshare board
-   has 8 MB octal PSRAM). Without PSRAM the wake word is unavailable but push-to-talk still works;
-   disable `CONFIG_SPIRAM` for boards without it.
-4. The Mac side (`mac/driver` uses a BlackHole-derived HAL plug-in and `mac/receiver` is Swift) is
-   macOS-only; the firmware itself only needs ESP-IDF ≥ 5.5, < 5.6 and the components pinned in
-   `firmware/main/idf_component.yml` (`esp_codec_dev`, `mdns`).
+- **Touch-LCD:** ES7210 dual-mic ADC mixed to mono, ST7789 LCD, three active-low buttons, CST816S
+  touch panel (350–1200 ms press toggles wake word), charging-status input, Li-ion battery on a
+  1/3 divider.
+- **ePaper V2:** ES8311 mic codec on I2S with MCLK, e-paper driver in `epaper.c` (2D framebuffer
+  plus partial/full refresh), BOOT hold ≥250 ms = PTT and BOOT tap = Enter/Cancel, PWR short press
+  = wake toggle, BOOT+PWR 3 s = power off, battery on a ×2 divider; charging status is unavailable.
+- Both boards cut the power latch after BOOT+PWR is held 3 s (restoring it after release if USB
+  power remains), detect PWR power-on, and keep the speaker PA disabled.
+
+The firmware derives its mDNS hostname automatically as `flowmic-<id>.local`, where `<id>` is the
+first 8 hex chars of SHA-256 of the device public key; the `_flowmic._udp` TXT records carry
+`board=touch_lcd_154|epaper_154` and `proto=4`. Pair each device with
+`./scripts/pair-device.sh`, which writes the same default host under `devices/<id>/host`. For a
+subnet where mDNS is blocked, pass `--host <ip>` to `pair-device.sh` or edit the device's `host`
+file. Loaded legacy `~/.config/flowmic/device_pub` uses `flowmic.local`, or `FLOWMIC_HOST` when
+set (the env var also overrides the only loaded device). Wake-word buffers need PSRAM
+(`CONFIG_SPIRAM=y` in `sdkconfig.defaults`; both boards have 8 MB octal PSRAM). Without PSRAM the
+wake word is unavailable but push-to-talk still works; disable `CONFIG_SPIRAM` for boards without
+it.
+
+The Mac side (`mac/driver` uses a BlackHole-derived HAL plug-in and `mac/receiver` is Swift) is
+macOS-only; the firmware itself only needs ESP-IDF ≥ 5.5, < 5.6 and the components pinned in
+`firmware/main/idf_component.yml` (`esp_codec_dev`, `mdns`).
 
 ## Troubleshooting
 
-- **Status says `AWAITING HOST`.** Check that the receiver is running (`tail -f ~/Library/Logs/flowmic.log`)
-  and that `ping flowmic.local` works. Guest networks often isolate clients from each other.
+- **Status says `AWAITING HOST` (Touch-LCD) or shows `NO MAC` (ePaper).** Check that the receiver
+  is running (`tail -f ~/Library/Logs/flowmic.log`), that it logs the device under
+  `flowmic-<id>.local`, and that `ping flowmic-<id>.local` works. For a legacy single-device setup
+  the host is `flowmic.local` or `FLOWMIC_HOST`. Guest networks often isolate clients from each
+  other. If the host is wrong, edit `~/.config/flowmic/devices/<id>/host` (or re-pair with
+  `--host`) and restart the receiver.
 - **Wispr doesn't react to BOOT, or PLUS doesn't press Enter (audio still streams).** The receiver
   logs `Accessibility permission missing` or `enter key: Accessibility permission missing` when
   its TCC grant no longer matches. `mac/install-receiver.sh` signs every build with a persistent
@@ -369,27 +451,38 @@ The firmware defaults to the Waveshare ESP32-S3-Touch-LCD-1.54 pinout. To port i
   log shows `system input -> Flow Mic` / `system input restored`) or select **Flow Mic** explicitly.
 - **Silence in recordings.** Run `system_profiler SPAudioDataType | grep -A5 "Flow Mic"`. If
   nothing shows, re-run `mac/driver/install.sh`.
-- **Bench test without pressing buttons.** `idf.py -DFLOWMIC_SELFTEST=1 build flash` simulates a
+- **Bench test without pressing buttons.** Build the chosen board with `-DFLOWMIC_SELFTEST=1`
+  (via `idf.py -B build/<board> -DSDKCONFIG=build/<board>/sdkconfig ... build flash`) to simulate a
   button hold for 8 s out of every 12 s (the Mac presses Fn on every simulated talk, so stop the
   receiver first if you don't want Wispr triggered). Rebuild with `-DFLOWMIC_SELFTEST=0` afterwards.
+- **Flash script refuses a board.** `flash-firmware.sh` checks the port's reported flash size:
+  `touch-lcd` expects 16MB and `epaper` expects 8MB. A mismatch means the wrong port or wrong
+  `--board`; fix it rather than passing `--force`. If `firmware/build/<board>/sdkconfig` belongs
+  to the other board, remove that build directory.
 - **Receiver after a device reboot drops audio silently.** Fixed: a new device nonce/session resets
   the audio and ENTER replay windows. If you see `dropped N replayed/out-of-order audio packet(s)` in
   the log, check for Wi-Fi packet reordering or a duplicate sender.
 - **`subscribe rejected: device not paired` / `subscribe rejected: unpaired computer` on the device,
   or `rejected: unknown device` in the receiver log.** The device is unpaired, erased, or paired
-  with a different computer. Plug it in over USB and run `./scripts/pair-device.sh` (it updates
-  `~/.config/flowmic/device_pub` and restarts the receiver). If the receiver log says
-  `fatal: no paired device`, pairing has not been run since install or `device_pub` was deleted.
-  For `--erase`, re-provision Wi-Fi and pair again; erasing NVS also resets wake-word settings and
-  generates a new device identity.
-- **PLUS button doesn't press Enter.** The receiver logs `enter key: Accessibility permission
-  missing` if PostEvent access was revoked (see above). On the device, `enter ignored: no session`
-  means the receiver is not connected/authenticated; a successful tap logs `enter sent` on the
-  device and `enter` in the receiver log.
-- **Wake word doesn't trigger.** Check the idle footer says `HEY RICK ON`; press and hold the screen
-  ~0.4 s or short-press middle PWR to toggle (badge updates). The receiver must be connected (`SYSTEM NOMINAL`).
-  Speak "hey rick" clearly from ~0.5-1 m; the synthetic-trained model may miss some voices/accents.
-  See `tools/wakeword/README.md` to retrain.
+  with a different computer. Plug it in over USB and run `./scripts/pair-device.sh` (it updates or
+  creates `~/.config/flowmic/devices/<id>/device_pub` and restarts the receiver). If the receiver
+  log says `fatal: no paired device`, pairing has not been run since install or all device records
+  were deleted. For `--erase`, re-provision Wi-Fi and pair that device again; erasing NVS also
+  resets wake-word settings and generates a new device identity. With several devices, check the
+  receiver log for the per-device label/host and ensure that device's `device_pub` matches.
+- **Enter/Cancel doesn't work.** The receiver logs `enter key: Accessibility permission missing`
+  if PostEvent access was revoked (see above). On the device, `enter ignored: no session` means the
+  receiver is not connected/authenticated; a successful tap logs `enter sent` on the device and
+  `enter` in the receiver log. On Touch-LCD tap **PLUS**; on ePaper V2 tap **BOOT** (<250 ms).
+- **Idle tap toggles wake word unexpectedly on Touch-LCD.** A plain tap is ignored; toggle requires
+  a deliberate 350–1200 ms press (or short-press PWR). Serial logs `touch rejected: ...` for ignored
+  contacts and `touch toggle: held N ms` for accepted ones. If loud audio is playing, contacts in
+  the 500 ms loud-guard window are rejected.
+- **Wake word doesn't trigger.** Check the idle footer says `HEY RICK ON` (Touch-LCD) or the page
+  says `WAKE ON` (ePaper); press and hold the screen ~0.4 s (350–1200 ms) on Touch-LCD or
+  short-press **PWR** on either board to toggle. The receiver must be connected (`SYSTEM NOMINAL`
+  on Touch-LCD, `LINKED` on ePaper). Speak "hey rick" clearly from ~0.5-1 m; the synthetic-trained
+  model may miss some voices/accents. See `tools/wakeword/README.md` to retrain.
 
 ## Security model
 
@@ -400,45 +493,50 @@ AES-256-GCM encrypts every audio/command packet. There is **no PSK or shared sec
 or on the device. Without physical USB access, an attacker cannot pair, MITM, or decrypt traffic;
 a Wi-Fi sniffer only sees ciphertext and fixed-size headers.
 
-- **Identities and pairing:** the device generates a P-256 key once and keeps the private key in
+- **Identities and pairing:** each device generates a P-256 key once and keeps the private key in
   NVS; the Mac generates one in `~/.config/flowmic/mac_key` (0600). `./scripts/pair-device.sh`
   sends the computer's public key over trusted USB (`FLOWMIC_PAIR <hex(mac_pub)>`); the device pins
-  it in NVS (replacing any previous computer) and returns its public key
-  (`FLOWMIC_PAIR_OK <hex(dev_pub)>`), which the script saves to
-  `~/.config/flowmic/device_pub` (0600). There is no trust-on-first-use over Wi-Fi: an unpaired
-  device rejects every `SUBSCRIBE`, and a receiver without `device_pub` refuses to run. The device
-  stores only its own private key, the computer's **public** key, and Wi-Fi credentials — no
-  computer private key or shared secret.
+  it in NVS (replacing any previous computer) and returns its own public key
+  (`FLOWMIC_PAIR_OK <hex(dev_pub)>`), which the script saves under
+  `~/.config/flowmic/devices/<id>/device_pub` (0600; legacy `~/.config/flowmic/device_pub` is still
+  read). There is no trust-on-first-use over Wi-Fi: an unpaired device rejects every `SUBSCRIBE`,
+  and a receiver with no paired device records refuses to run. Each device stores only its own
+  private key, the computer's **public** key, and Wi-Fi credentials — no computer private key or
+  shared secret.
 - **SUBSCRIBE** (Mac → device): 230 bytes = header (12) ‖ client nonce (16) ‖ ephemeral P-256
   `mac_eph_pub` (65) ‖ static `mac_pub` (65) ‖ ECDSA P-256 signature (72-byte field, over
   `"FMICHELLO4"‖header‖nonce‖mac_eph_pub‖mac_pub`). The device verifies the signature, requires
   the pinned computer key, checks the replay sequence, validates `mac_eph_pub`, and computes an
   ECDH shared secret.
 - **Session key:** 32 bytes = HKDF-SHA256(ikm = ECDH(`mac_eph_priv`, `dev_eph_pub`), salt =
-  client nonce ‖ device nonce, info = `"flowmic v4 session"`). `mac_eph` is fresh per receiver
-  process, `dev_eph` is fresh per device boot, and `device_nonce` is fresh per boot — so captured
-  sessions stay secret after long-term keys are compromised (forward secrecy).
+  client nonce ‖ device nonce, info = `"flowmic v4 session"`). Each receiver device session has its
+  own fresh `client_nonce` and ephemeral `mac_eph` keypair; `dev_eph` and `device_nonce` are fresh
+  per device boot — so captured sessions stay secret after long-term keys are compromised (forward
+  secrecy), and two devices never share a session key.
 - **ACK** (device → Mac): 262 bytes = header (12) ‖ client nonce (16) ‖ device nonce (16) ‖
   `dev_eph_pub` (65) ‖ `dev_pub` (65) ‖ ECDSA P-256 signature (72, over
   `"FMICACK4"‖header‖nonce‖dn‖mac_eph_pub‖dev_eph_pub‖dev_pub‖mac_pub`) ‖ AES-256-GCM tag (16,
   empty plaintext, AAD = bytes 0..245). The Mac derives the same session key with `mac_eph_priv`,
   verifies the GCM tag before using any field, verifies the signature, and requires `dev_pub` to
-  match the USB-pinned `device_pub` — a different device or relay is rejected.
+  match that session's USB-pinned device key (`devices/<id>/device_pub` or legacy `device_pub`) —
+  a different device or relay is rejected.
 - **AUDIO** (device → Mac): 988 bytes = header (12) ‖ AES-256-GCM ciphertext (960 = 10 ms 48 kHz
   mono) ‖ tag (16, AAD = header). IV = stream prefix (`AU`) ‖ 2 zeros ‖ uint64 LE sequence. The
   device only sends audio to the authenticated, pinned computer.
 - **ENTER** (device → Mac): 28 bytes = header (12, type 4) ‖ AES-256-GCM tag (16, empty plaintext,
-  AAD = header). IV = `gcm_iv('A','E', seq)`. Sent when the right PLUS button is tapped while idle
-  during an authenticated session. Pressing PLUS while a dictation session is still active queues
-  the Return until Fn is released + `FLOWMIC_ENTER_DELAY`. The Mac verifies the tag and a strictly
-  newer sequence, then synthesizes a Return key tap (keycode 36, no modifiers). Without a
-  peer/session the device does not send it.
+  AAD = header). IV = `gcm_iv('A','E', seq)`. Sent when the Touch-LCD **PLUS** button (or ePaper
+  **BOOT** tap) is used while idle during an authenticated session. If any dictation session is
+  active, the Return is queued until Fn is released + `FLOWMIC_ENTER_DELAY`; if a talk is active,
+  ENTER is treated as Cancel. The Mac verifies the tag and a strictly newer sequence, then
+  synthesizes a Return key tap (keycode 36, no modifiers). Without a peer/session the device does
+  not send it.
 - **CANCEL** (device → Mac): 28 bytes = header (12, type 5) ‖ AES-256-GCM tag (16, empty plaintext,
   AAD = header). IV = `gcm_iv('A','X', seq)` (distinct from ACK's `'A','C'` to avoid nonce reuse).
-  Sent when the right PLUS button is tapped while recording (hold-to-talk, hands-free, or wake
-  word). The device stops streaming immediately and ignores a held talk button until release; the
-  receiver verifies the tag and a strictly newer sequence, cancels any queued Return, taps Escape
-  (keycode 53) to cancel Wispr Flow's recording, and releases Fn / hands-free.
+  Sent when Touch-LCD **PLUS** (or ePaper **BOOT** tap) is used while recording (hold-to-talk,
+  hands-free, or wake word). The device stops streaming immediately and ignores a held talk button
+  until release; the receiver verifies the tag and a strictly newer sequence, cancels any queued
+  Return, stops all active multi-device talkers, taps Escape (keycode 53) to cancel Wispr Flow's
+  recording, and releases Fn / hands-free.
 - **Wi-Fi:** runtime provisioning over trusted USB; device NVS remembers up to 8 networks across
   normal reflashes; only WPA2/WPA3 (8–63 char) accepted; driver enforces WPA2 threshold and enables
   PMF capability. Wi-Fi on the LAN is treated as untrusted; the UDP protocol is end-to-end
@@ -447,12 +545,14 @@ a Wi-Fi sniffer only sees ciphertext and fixed-size headers.
   ACK/audio/ENTER/CANCEL GCM tags), and enforces strictly newer sequence numbers per stream
   (replays are dropped and logged).
 
-**Re-pairing:** plug the device in over USB and run `./scripts/pair-device.sh`. This replaces the
-computer pin on the device and rewrites `~/.config/flowmic/device_pub` on this Mac, then restarts
-the receiver. To pair a different Mac, run `./scripts/pair-device.sh` on that Mac (the device
-replaces its pinned computer key; the old Mac can no longer authenticate). To reset everything,
-`./scripts/flash-firmware.sh --erase` wipes device NVS (Wi-Fi, pairing, device identity,
-wake-word setting), re-provisions Wi-Fi, and requires pairing again.
+**Re-pairing:** plug one device in over USB and run
+`./scripts/pair-device.sh --board <board> --port <port>`. This replaces the computer pin on that
+device and rewrites (or creates) its `~/.config/flowmic/devices/<id>/device_pub` and `host` on
+this Mac, then restarts the receiver; other paired devices are untouched. To pair a different Mac,
+run `./scripts/pair-device.sh` on that Mac (the device replaces its pinned computer key; the old
+Mac can no longer authenticate to that device). To reset one device,
+`./scripts/flash-firmware.sh --board <board> --erase` wipes device NVS (Wi-Fi, pairing, device
+identity, wake-word setting), re-provisions Wi-Fi, and requires pairing again.
 
 Bounds are enforced on the Mac, which never trusts the device:
 
@@ -463,17 +563,18 @@ Bounds are enforced on the Mac, which never trusts the device:
 | Talk starts per rolling minute | 20 | `FLOWMIC_START_LIMIT` |
 | Audio-loss release (Fn released after silence) | 1.5 s | — |
 
-The receiver only injects Fn (dictation for Wispr Flow), Return (authenticated ENTER packet
-from the right PLUS button), and Escape (authenticated CANCEL packet while recording), never
-arbitrary keystrokes. Other environment knobs: `FLOWMIC_HOST`
-(default `flowmic.local`), `FLOWMIC_SECRETS_DIR`, `FLOWMIC_PTT_KEY=none` (disable Fn;
-Return stays enabled), `FLOWMIC_ENTER_DELAY` (seconds to wait after Fn release before Return;
-default 0.4). `FLOWMIC_HOST`, `FLOWMIC_PTT_KEY` and `FLOWMIC_ENTER_DELAY` are captured into the
-LaunchAgent plist by `mac/install-receiver.sh` when set in its environment, e.g.
-`FLOWMIC_HOST=192.168.1.50 ./mac/install-receiver.sh` when the device is on a different subnet
-than the Mac (mDNS does not cross subnets). Reinstalling without `FLOWMIC_HOST` resets the agent
-to `flowmic.local`. On a routed subnet UDP loss can be high; for reliable audio put the device on
-the same Wi-Fi as the Mac.
+The receiver only injects Fn (dictation for Wispr Flow), Return (authenticated ENTER packet from
+Touch-LCD PLUS / ePaper BOOT tap), and Escape (authenticated CANCEL packet while recording), never
+arbitrary keystrokes. Other environment knobs: `FLOWMIC_HOST` (legacy single-device host override,
+or override when exactly one device is loaded; default hosts come from each device's `host` file),
+`FLOWMIC_SECRETS_DIR`, `FLOWMIC_PTT_KEY=none` (disable Fn; Return stays enabled),
+`FLOWMIC_ENTER_DELAY` (seconds to wait after Fn release before Return; default 0.4).
+`FLOWMIC_HOST`, `FLOWMIC_PTT_KEY` and `FLOWMIC_ENTER_DELAY` are captured into the LaunchAgent
+plist by `mac/install-receiver.sh` when set in its environment, e.g.
+`FLOWMIC_HOST=192.168.1.50 ./mac/install-receiver.sh` for a single legacy device across subnets.
+For multiple devices, use each device's `devices/<id>/host` file (or `pair-device.sh --host`).
+Reinstalling without `FLOWMIC_HOST` removes that override. On a routed subnet UDP loss can be
+high; for reliable audio put devices on the same Wi-Fi as the Mac.
 
 Residual limits: physical USB access is trusted by design — it can re-pair the device (replacing
 the pinned computer key), reflash it, and read device flash. Device flash contains the device's own
@@ -481,8 +582,9 @@ private key, the paired computer's **public** key, and provisioned Wi-Fi passwor
 NVS because the device must remember them); it contains no computer private key, audio, dictated
 text, or PSK. Anyone with the device can connect it to another Mac and pair it, which also stops
 your Mac from authenticating until you re-pair. Treat `~/.config/flowmic` as secret (it holds
-`mac_key`; `device_pub` is public, and the transient Wi-Fi queue and `input_restore_uid` fallback
-UID are not secrets). An attacker with the
+`mac_key`; each `devices/<id>/` holds only the public `device_pub`, host, and optional board
+metadata, and the transient Wi-Fi queue and `input_restore_uid` fallback UID are not secrets). An
+attacker with the
 device's flash contents could impersonate the device to your Mac (device private key) and read
 Wi-Fi credentials; rotate Wi-Fi if the device is lost. Without USB access, an on-path Wi-Fi
 attacker can only drop/duplicate/reorder UDP packets (DoS); handshake signatures + USB pins prevent

@@ -4,31 +4,36 @@ Audit date: 2026-12-26. What the project exposes on the Mac and on the LAN, and 
 
 ## Local machine (Mac receiver)
 
-- **No open ports.** The receiver only opens an outbound connected UDP socket to the device
-  (`flowmic.local:47800`, IPv4). Verified with `lsof -nP -iUDP -a -c flowmic` and
-  `lsof -nP -iTCP -sTCP:LISTEN -a -c flowmic` → only one connected UDP endpoint, zero listening
-  TCP/UDP ports. No HTTP server, no shell endpoint, no inbound daemon.
+- **No open ports.** The receiver only opens outbound connected UDP sockets to each paired device
+  (`flowmic-<id>.local:47800`, IPv4; legacy `flowmic.local:47800` or `FLOWMIC_HOST`). Check with
+  `lsof -nP -iUDP -a -c flowmic` (one connected UDP endpoint per active pair) and
+  `lsof -nP -iTCP -sTCP:LISTEN -a -c flowmic` → zero listening TCP/UDP ports. No HTTP server, no
+  shell endpoint, no inbound daemon.
 - **LaunchAgent:** `~/Library/LaunchAgents/com.flowmic.receiver.plist` runs
   `~/Library/Application Support/flowmic/flowmic-receiver` at login with `KeepAlive`. It is user-level
   (`gui/<uid>`), not a system LaunchDaemon. Uninstall with `scripts/uninstall.sh`.
 - **Pinned identities and pairing (protocol v4):** the receiver generates a P-256 computer key in
   `~/.config/flowmic/mac_key` (0600); the private key never leaves the Mac. `scripts/pair-device.sh`
-  sends its public key to the device over trusted USB (`FLOWMIC_PAIR <hex(mac_pub)>`), and saves
-  the device's returned public key to `~/.config/flowmic/device_pub` (0600). Both pins therefore
-  come from physical USB; there is no trust-on-first-use over Wi-Fi and no shared secret. The
-  receiver refuses to run without `device_pub`, and rejects any ACK whose device public key differs.
-  The device pins the computer public key in NVS (`FLOWMIC_PAIR` replaces a previous computer and
-  immediately clears any active audio session) and rejects any `SUBSCRIBE` from another key or
-  from an unpaired device.
+  sends its public key to each device over trusted USB (`FLOWMIC_PAIR <hex(mac_pub)>`), and saves
+  each returned device public key to `~/.config/flowmic/devices/<id>/device_pub` (0600, with host
+  and optional board metadata; legacy `~/.config/flowmic/device_pub` is still read). Both pins
+  therefore come from physical USB; there is no trust-on-first-use over Wi-Fi and no shared secret.
+  The receiver refuses to run without at least one pinned device, runs one session per device, and
+  rejects any ACK whose device public key differs from **that session's** pinned key. Each device
+  pins the computer public key in NVS (`FLOWMIC_PAIR` replaces a previous computer and immediately
+  clears any active audio session) and rejects any `SUBSCRIBE` from another key or from an unpaired
+  device.
 - **No computer secrets on the device:** device NVS stores only its own private key, the computer's
   **public** key, and Wi-Fi credentials required to remember networks. There is no PSK, password,
   audio, or dictated text. Another Mac can plug the device in over USB and pair it without
   extracting any data from this Mac (pairing replaces the device's computer pin; this Mac then
   cannot authenticate until re-paired).
-- **Forward-secret session keys:** the receiver creates an ephemeral P-256 keypair per process and
-  the device creates one per boot; session key = HKDF-SHA256(ikm = ECDH(ephemerals),
-  salt = client_nonce ‖ device_nonce, info = `"flowmic v4 session"`). A passive Wi-Fi sniffer sees
-  only fixed-size headers, public keys, signatures, and ciphertext (no plaintext audio/commands).
+- **Forward-secret session keys:** the receiver creates a fresh `client_nonce` and ephemeral P-256
+  keypair per device session, and each device creates one ephemeral keypair per boot; session key =
+  HKDF-SHA256(ikm = ECDH(ephemerals), salt = client_nonce ‖ device_nonce,
+  info = `"flowmic v4 session"`). Sessions for different devices never share a key. A passive
+  Wi-Fi sniffer sees only fixed-size headers, public keys, signatures, and ciphertext (no plaintext
+  audio/commands).
 - **Packet validation:** every accepted SUBSCRIBE/ACK/audio/ENTER/CANCEL packet must pass
   exact-size, version, signature, GCM tag, pinned-key, and strictly-newer sequence checks. The ACK
   GCM tag is verified before fields are trusted; the AUDIO/ENTER/CANCEL tags use the session key
@@ -60,20 +65,25 @@ Audit date: 2026-12-26. What the project exposes on the Mac and on the LAN, and 
   input UID after 8 s without device packets or on shutdown (no TCC grant required; this affects
   all apps that follow the system default input).
 - **Secrets on disk:** `~/.config/flowmic/mac_key` (32-byte computer private identity key),
-  `~/.config/flowmic/device_pub` (pinned public device key), and a transient
-  `~/.config/flowmic/wifi_networks` pending queue (deleted after successful USB provisioning) are
-  mode `0600` inside a `0700` directory. Wi-Fi passwords are sent over trusted USB serial and
-  stored in device NVS; none are compiled into firmware. No PSK exists. Secrets are never logged or
-  committed to git (history audited). The transient `~/.config/flowmic/input_restore_uid` records
-  the previous default input UID while the receiver has Flow Mic selected; it is deleted on restore.
+  `~/.config/flowmic/devices/<id>/device_pub` (pinned public device keys; `devices/` and each
+  device directory are `0700`, files `0600`), legacy `~/.config/flowmic/device_pub` (read-only
+  compatibility), and a transient `~/.config/flowmic/wifi_networks` pending queue (deleted after
+  successful USB provisioning) are mode `0600` inside a `0700` directory. Optional
+  `devices/<id>/host` and `board` files are public metadata. Wi-Fi passwords are sent over trusted
+  USB serial and stored in device NVS; none are compiled into firmware. No PSK exists. Secrets are
+  never logged or committed to git (history audited). The transient
+  `~/.config/flowmic/input_restore_uid` records the previous default input UID while the receiver
+  has Flow Mic selected; it is deleted on restore.
 - **Logs:** `~/Library/Logs/flowmic.log` contains event logs only (no keys, Wi-Fi credentials, or
-  audio).
+  audio). Per-device logs include the device label and host.
 
 ## LAN / device (ESP32-S3)
 
 - **Device socket:** the firmware binds a single UDP socket on port **47800**, IPv4 any, and
-  advertises `_flowmic._udp` via mDNS. There is no TCP listener, no AP mode, no cloud/internet
-  connection; the device joins your Wi-Fi as a station only.
+  advertises `_flowmic._udp` via mDNS. The hostname is `flowmic-<fp8>.local` (first 8 hex chars of
+  SHA-256 of the device public key; legacy firmware used `flowmic.local`), with TXT records
+  `board=touch_lcd_154|epaper_154` and `proto=4`. There is no TCP listener, no AP mode, no
+  cloud/internet connection; the device joins your Wi-Fi as a station only.
 - **Authentication (protocol v4):** the device ignores any packet that is not exactly 230 bytes,
   `FMIC` v4 `SUBSCRIBE`; it verifies the computer ECDSA signature over
   `"FMICHELLO4"‖header‖nonce‖mac_eph_pub‖mac_pub`, requires an existing USB-paired computer key
@@ -101,7 +111,8 @@ Audit date: 2026-12-26. What the project exposes on the Mac and on the LAN, and 
   signatures prevent MITM, and ephemeral ECDH + GCM prevent decryption.
 - **Wake word:** classified on-device (small CNN, weights in flash, buffers in PSRAM); no audio
   leaves the device unless a push-to-talk, hands-free, or wake-word session is active. Wake-word
-  detection runs only when enabled (toggle ~0.4 s screen press / short PWR press; persisted in NVS) while idle;
+  detection runs only when enabled (toggle 350–1200 ms Touch-LCD screen press or short PWR press on
+  either board; persisted in NVS) while idle;
   a trigger starts a talk session only if an authenticated receiver session exists, so it cannot
   open the mic without a connected host.
 - **No inbound surface beyond port 47800:** unauthenticated packets are dropped; they can only
@@ -115,17 +126,18 @@ Audit date: 2026-12-26. What the project exposes on the Mac and on the LAN, and 
 lsof -nP -i -a -c flowmic                         # only outbound connected UDP
 lsof -nP -iTCP -sTCP:LISTEN | grep -i flowmic     # empty
 launchctl print gui/$(id -u)/com.flowmic.receiver | grep -E 'state =|program ='
-stat -f '%Sp %N' ~/.config/flowmic ~/.config/flowmic/*
+stat -f '%Sp %N' ~/.config/flowmic ~/.config/flowmic/devices ~/.config/flowmic/devices/*
 tail -20 ~/Library/Logs/flowmic.log
 ```
 
 ## Out of scope / by design
 
 - The receiver synthesizes Fn key events (needed for Wispr Flow hands-free) only while a
-  GCM-authenticated talk session from the paired device is active. It also synthesizes a Return
-  key tap (keycode 36, no modifiers) only for a GCM-authenticated ENTER packet from the paired
-  device with a strictly newer sequence, and Escape (keycode 53) only for a GCM-authenticated
-  CANCEL packet while recording. ENTER is not rate-limited beyond the button press on the device.
-  No other keys are injected.
+  GCM-authenticated talk session from a paired device is active (kept held while any paired
+  device talks; mixed audio for concurrent talkers). It also synthesizes a Return key tap
+  (keycode 36, no modifiers) only for a GCM-authenticated ENTER packet from a paired device with a
+  strictly newer sequence, and Escape (keycode 53) only for a GCM-authenticated CANCEL packet while
+  recording (stops all active talkers). ENTER is not rate-limited beyond the button press on the
+  device. No other keys are injected.
 - The wake-word detector runs entirely on the device; no audio leaves the device unless a talk
   session (button, hands-free, or wake word) is active.

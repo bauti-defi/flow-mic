@@ -15,7 +15,6 @@ import os
 
 let feedDeviceUID = "FlowMic_2_UID"
 let inputDeviceUID = "FlowMic_UID"
-let deviceHost = ProcessInfo.processInfo.environment["FLOWMIC_HOST"] ?? "flowmic.local"
 let devicePort: UInt16 = 47800
 let sampleRate = 48000.0
 
@@ -202,18 +201,113 @@ func loadOrCreateMacKey() -> P256.Signing.PrivateKey? {
     return nil
 }
 
-/// Loads the pinned device public key (`$FLOWMIC_SECRETS_DIR/device_pub`, 65 bytes). Absent means
-/// this computer has not run scripts/pair-device.sh yet; malformed pin is fatal so we never
+struct PairedDevice {
+    let id: String
+    var host: String
+    let pub: Data
+    let label: String
+}
+
+/// Hostnames are used verbatim as NWConnection host strings; allow DNS/IPv4/IPv6-ish syntax.
+func validHost(_ host: String) -> Bool {
+    guard !host.isEmpty, host.count <= 253 else { return false }
+    for scalar in host.unicodeScalars {
+        let v = scalar.value
+        let ok = (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+            || v == 46  // .
+            || v == 58  // :
+            || v == 95  // _
+            || v == 45  // -
+        if !ok { return false }
+    }
+    return true
+}
+
+func validatedHost(_ host: String, source: String) -> String {
+    guard validHost(host) else {
+        log("fatal: invalid host \"\(host)\" from \(source); expected 1-253 chars of [A-Za-z0-9.:_-]")
+        exit(1)
+    }
+    return host
+}
+
+/// Reads a pinned 65-byte uncompressed P-256 public key. Malformed pins are fatal so we never
 /// silently re-pair.
-func loadPinnedDevicePub() -> Data? {
-    let path = secretsDir + "/device_pub"
-    guard FileManager.default.fileExists(atPath: path) else { return nil }
+func readPinnedDevicePub(_ path: String) -> Data {
     guard let raw = try? Data(contentsOf: URL(fileURLWithPath: path)), raw.count == pubKeySize,
           raw.first == 0x04, (try? P256.Signing.PublicKey(x963Representation: raw)) != nil else {
         log("fatal: malformed \(path); expected 65-byte P-256 public key (delete it to pair again)")
         exit(1)
     }
     return raw
+}
+
+/// Loads all paired devices from `$FLOWMIC_SECRETS_DIR/devices/<id>/device_pub` plus the legacy
+/// single-device `$FLOWMIC_SECRETS_DIR/device_pub` (when its key is not already loaded).
+func loadPairedDevices() -> [PairedDevice] {
+    let fm = FileManager.default
+    var devices: [PairedDevice] = []
+    let devicesRoot = secretsDir + "/devices"
+    var rootIsDir: ObjCBool = false
+    if fm.fileExists(atPath: devicesRoot, isDirectory: &rootIsDir), rootIsDir.boolValue {
+        let names: [String]
+        do {
+            names = try fm.contentsOfDirectory(atPath: devicesRoot).sorted()
+        } catch {
+            log("fatal: cannot list \(devicesRoot): \(error)")
+            exit(1)
+        }
+        for name in names {
+            let dir = devicesRoot + "/" + name
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else { continue }
+            let pubPath = dir + "/device_pub"
+            guard fm.fileExists(atPath: pubPath) else { continue }
+            let pub = readPinnedDevicePub(pubPath)
+            if devices.contains(where: { constantTimeEqual($0.pub, pub) }) {
+                log("ignoring duplicate paired device \(name) (same public key as an earlier device)")
+                continue
+            }
+            let id = fingerprint(pub)
+            let hostPath = dir + "/host"
+            var host = "flowmic-\(id).local"
+            if fm.fileExists(atPath: hostPath) {
+                guard let raw = try? Data(contentsOf: URL(fileURLWithPath: hostPath)),
+                      let text = String(data: raw, encoding: .utf8) else {
+                    log("fatal: cannot read \(hostPath)")
+                    exit(1)
+                }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    log("fatal: empty host file \(hostPath)")
+                    exit(1)
+                }
+                host = validatedHost(trimmed, source: hostPath)
+            }
+            devices.append(PairedDevice(id: id, host: host, pub: pub, label: name.isEmpty ? host : name))
+        }
+    }
+
+    let legacyPath = secretsDir + "/device_pub"
+    var legacyEntry = false
+    if fm.fileExists(atPath: legacyPath) {
+        let pub = readPinnedDevicePub(legacyPath)
+        if !devices.contains(where: { constantTimeEqual($0.pub, pub) }) {
+            let host = validatedHost(ProcessInfo.processInfo.environment["FLOWMIC_HOST"] ?? "flowmic.local",
+                                     source: legacyPath)
+            devices.append(PairedDevice(id: fingerprint(pub), host: host, pub: pub, label: "legacy"))
+            legacyEntry = true
+        }
+    }
+
+    if let envHost = ProcessInfo.processInfo.environment["FLOWMIC_HOST"], !legacyEntry {
+        if devices.count == 1 {
+            devices[0].host = validatedHost(envHost, source: "FLOWMIC_HOST")
+        } else {
+            log("warning: ignoring FLOWMIC_HOST: \(devices.count) paired devices are loaded")
+        }
+    }
+    return devices
 }
 
 /// Wrap-safe "seq is newer than last" check (rejects duplicates, replays and stale packets).
@@ -235,9 +329,11 @@ func log(_ message: String) {
     FileHandle.standardError.write("\(ts) \(message)\n".data(using: .utf8)!)
 }
 
-// MARK: - Jitter buffer (network thread writes, render thread reads)
+// MARK: - Audio stream + mixer (network thread writes, render thread reads)
 
-final class JitterBuffer: @unchecked Sendable {
+/// Per-device PCM ring buffer. `pullAdd` mixes into whatever is already in the output buffer;
+/// the shared Mixer owns zeroing and clamping.
+final class AudioStream: @unchecked Sendable {
     private let capacity = 48000  // 1 s
     private let prefill = 2880    // 60 ms before playback starts (Wi-Fi jitter headroom)
     private let maxFill = 9600    // 200 ms; above this, drop backlog to bound latency
@@ -246,13 +342,25 @@ final class JitterBuffer: @unchecked Sendable {
     private var readIndex = 0
     private var count = 0
     private var playing = false
-    private(set) var underruns = 0
+    private var underruns = 0
+    var underrunCount: Int {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        return underruns
+    }
 
     init() {
         storage = .allocate(capacity: capacity)
         storage.initialize(repeating: 0, count: capacity)
         lock = .allocate(capacity: 1)
         lock.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        storage.deinitialize(count: capacity)
+        storage.deallocate()
+        lock.deinitialize(count: 1)
+        lock.deallocate()
     }
 
     func reset() {
@@ -290,13 +398,14 @@ final class JitterBuffer: @unchecked Sendable {
         return seconds
     }
 
-    func pull(into out: UnsafeMutablePointer<Float32>, frames: Int) {
+    /// Adds this stream's samples into `out` without zeroing it.
+    func pullAdd(into out: UnsafeMutablePointer<Float32>, frames: Int) {
         os_unfair_lock_lock(lock)
         if !playing && count >= prefill { playing = true }
-        var i = 0
         if playing {
+            var i = 0
             while i < frames && count > 0 {
-                out[i] = Float32(storage[readIndex]) / 32768
+                out[i] += Float32(storage[readIndex]) / 32768
                 readIndex = (readIndex + 1) % capacity
                 count -= 1
                 i += 1
@@ -307,9 +416,61 @@ final class JitterBuffer: @unchecked Sendable {
             }
         }
         os_unfair_lock_unlock(lock)
-        while i < frames {
-            out[i] = 0
-            i += 1
+    }
+}
+
+/// Mixes up to 8 device streams into the single Flow Mic output. `render` allocates nothing.
+final class Mixer: @unchecked Sendable {
+    static let maxStreams = 8
+    private let lock: UnsafeMutablePointer<os_unfair_lock>
+    private var streams: [AudioStream?]
+
+    init() {
+        lock = .allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
+        streams = [AudioStream?](repeating: nil, count: Mixer.maxStreams)
+    }
+
+    deinit {
+        lock.deinitialize(count: 1)
+        lock.deallocate()
+    }
+
+    func add(_ stream: AudioStream) -> Bool {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        for i in 0..<streams.count where streams[i] === stream { return true }
+        for i in 0..<streams.count where streams[i] == nil {
+            streams[i] = stream
+            return true
+        }
+        return false
+    }
+
+    func remove(_ stream: AudioStream) {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        for i in 0..<streams.count where streams[i] === stream {
+            streams[i] = nil
+        }
+    }
+
+    func render(into out: UnsafeMutablePointer<Float32>, frames: Int) {
+        for i in 0..<frames { out[i] = 0 }
+        os_unfair_lock_lock(lock)
+        for i in 0..<streams.count {
+            if let stream = streams[i] {
+                stream.pullAdd(into: out, frames: frames)
+            }
+        }
+        os_unfair_lock_unlock(lock)
+        for i in 0..<frames {
+            let v = out[i]
+            if v > 1 {
+                out[i] = 1
+            } else if v < -1 {
+                out[i] = -1
+            }
         }
     }
 }
@@ -376,17 +537,17 @@ func setDefaultInputDevice(_ device: AudioDeviceID) -> Bool {
 }
 
 let renderCallback: AURenderCallback = { refCon, _, _, _, frames, ioData in
-    let jitter = Unmanaged<JitterBuffer>.fromOpaque(refCon).takeUnretainedValue()
+    let mixer = Unmanaged<Mixer>.fromOpaque(refCon).takeUnretainedValue()
     guard let ioData else { return noErr }
     let buffers = UnsafeMutableAudioBufferListPointer(ioData)
     for buffer in buffers {
         guard let data = buffer.mData else { continue }
-        jitter.pull(into: data.assumingMemoryBound(to: Float32.self), frames: Int(frames))
+        mixer.render(into: data.assumingMemoryBound(to: Float32.self), frames: Int(frames))
     }
     return noErr
 }
 
-func startOutput(device: AudioDeviceID, jitter: JitterBuffer) -> AudioUnit {
+func startOutput(device: AudioDeviceID, mixer: Mixer) -> AudioUnit {
     var description = AudioComponentDescription(
         componentType: kAudioUnitType_Output,
         componentSubType: kAudioUnitSubType_HALOutput,
@@ -414,7 +575,7 @@ func startOutput(device: AudioDeviceID, jitter: JitterBuffer) -> AudioUnit {
 
     var callback = AURenderCallbackStruct(
         inputProc: renderCallback,
-        inputProcRefCon: Unmanaged.passUnretained(jitter).toOpaque())
+        inputProcRefCon: Unmanaged.passUnretained(mixer).toOpaque())
     check(AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
                                &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size)), "set render callback")
     check(AudioUnitInitialize(unit), "AudioUnitInitialize")
@@ -561,68 +722,59 @@ final class DictationKey {
 
 // MARK: - Network
 
-final class Receiver: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "flowmic.net")
-    private let jitter: JitterBuffer
-    private let dictationKey: DictationKey
-    private let clientNonce: Data
-    private let macKey: P256.Signing.PrivateKey
-    private let macPub: Data
-    private let macEphKey: P256.KeyAgreement.PrivateKey
-    private let macEphPub: Data
-    private let macFingerprint: String
-    private var pinnedDevicePub: Data?
-    private var unknownDeviceLogged = false
-    private var lastAudio = Date.distantPast
-    private var connection: NWConnection?
-    private var connectionStarted = Date.distantPast
-    private var lastHeard = Date.distantPast  // any authenticated packet from the device
-    private var lastEnterSeq: UInt32?
-    private var subscribeSeq: UInt32 = 0
-    private var sessionKey: SymmetricKey?
-    private var deviceNonce: Data?
-    private var lastAckSeq: UInt32?
-    private var lastAudioSeq: UInt32?
-    private var rejectedPackets = 0
-    private var replayDrops = 0
-    private var talkPackets = 0
-    private var talkLost = 0
-    private var talkStarted = Date()
-    private var talkPeak: Int16 = 0
-    private var lastStatus = ""
-    private var timer: DispatchSourceTimer?
+/// Owns the shared mixer, dictation key, input switching and talk coordination for every paired
+/// device session. All mutable state is accessed on `queue`. One timer ticks all sessions.
+final class ReceiverHub: @unchecked Sendable {
+    let queue: DispatchQueue
+    let mixer: Mixer
+    let dictationKey: DictationKey
+    let macKey: P256.Signing.PrivateKey
+    let macPub: Data
+    let macFingerprint: String
+    private(set) var sessions: [Receiver] = []
 
     // Bounds the receiver enforces on an untrusted device (env-overridable for tests).
-    let holdCap: TimeInterval = Double(ProcessInfo.processInfo.environment["FLOWMIC_HOLD_CAP_S"] ?? "") ?? 120
-    let handsFreeCap: TimeInterval = Double(ProcessInfo.processInfo.environment["FLOWMIC_HANDSFREE_CAP_S"] ?? "") ?? 600
-    let startLimit: Int = Int(ProcessInfo.processInfo.environment["FLOWMIC_START_LIMIT"] ?? "") ?? 20
+    let holdCap: TimeInterval
+    let handsFreeCap: TimeInterval
+    let startLimit: Int
     // Wispr Flow pastes shortly after the Fn key is released; defer Return when a
     // talk session is still active so the submit doesn't land before the paste.
-    let enterDelay: TimeInterval = max(0, Double(ProcessInfo.processInfo.environment["FLOWMIC_ENTER_DELAY"] ?? "") ?? 0.4)
-    private var returnQueued = false
-    private var talkActive = false
-    private var lastCancelSeq: UInt32? = nil
+    let enterDelay: TimeInterval
+
+    private var activeTalkers: [ObjectIdentifier: Receiver] = [:]
+    private var activeHandsFree: Set<ObjectIdentifier> = []
     private var holdStarted = Date.distantPast
     private var handsFreeStarted = Date.distantPast
     private var holdCapped = false
     private var handsFreeCapped = false
-    private var talkRejected = false
     private var startTimes: [Date] = []
+    private var returnQueued = false
+    private var lastHeard = Date.distantPast  // any authenticated packet from any device
     private var inputSwitchedToFlowMic = false
+    private var inputAlreadyFlowMic = false
     private var previousInputUID: String?
+    private var timer: DispatchSourceTimer?
 
-    init(jitter: JitterBuffer, clientNonce: Data,
-         macKey: P256.Signing.PrivateKey, macPub: Data, pinnedDevicePub: Data?) {
-        self.jitter = jitter
-        self.dictationKey = DictationKey(queue: queue)
-        self.clientNonce = clientNonce
+    init(devices: [PairedDevice], macKey: P256.Signing.PrivateKey, macPub: Data) {
+        let q = DispatchQueue(label: "flowmic.net")
+        self.queue = q
+        self.mixer = Mixer()
+        self.dictationKey = DictationKey(queue: q)
         self.macKey = macKey
         self.macPub = macPub
-        let eph = P256.KeyAgreement.PrivateKey()
-        self.macEphKey = eph
-        self.macEphPub = eph.publicKey.x963Representation
         self.macFingerprint = fingerprint(macPub)
-        self.pinnedDevicePub = pinnedDevicePub
+        self.holdCap = Double(ProcessInfo.processInfo.environment["FLOWMIC_HOLD_CAP_S"] ?? "") ?? 120
+        self.handsFreeCap = Double(ProcessInfo.processInfo.environment["FLOWMIC_HANDSFREE_CAP_S"] ?? "") ?? 600
+        self.startLimit = Int(ProcessInfo.processInfo.environment["FLOWMIC_START_LIMIT"] ?? "") ?? 20
+        self.enterDelay = max(0, Double(ProcessInfo.processInfo.environment["FLOWMIC_ENTER_DELAY"] ?? "") ?? 0.4)
+        for device in devices {
+            let session = Receiver(hub: self, device: device)
+            guard mixer.add(session.stream) else {
+                log("fatal: more than \(Mixer.maxStreams) paired devices are not supported")
+                exit(1)
+            }
+            sessions.append(session)
+        }
     }
 
     var dictationKeyEnabled: Bool { dictationKey.enabled }
@@ -641,54 +793,38 @@ final class Receiver: @unchecked Sendable {
         self.timer = timer
     }
 
-    /// Release the dictation key (shutdown path). Runs on the receiver queue.
+    /// Release the dictation key and restore input (shutdown path). Runs on the receiver queue.
     func stop(then done: @escaping () -> Void) {
         queue.async { [self] in
+            timer?.cancel()
+            timer = nil
             restorePreviousInput()
             dictationKey.endNow()
+            for session in sessions { session.shutdown() }
             queue.asyncAfter(deadline: .now() + DictationKey.tapGap * 4, execute: done)
         }
     }
 
     private func tick() {
         let now = Date()
-        // Hard caps, enforced here regardless of what the device claims.
-        if talkActive && dictationKey.handsFree && !handsFreeCapped && now.timeIntervalSince(handsFreeStarted) > handsFreeCap {
+        // Hard caps, enforced here regardless of what the devices claim.
+        if !activeTalkers.isEmpty && dictationKey.handsFree && !handsFreeCapped
+            && now.timeIntervalSince(handsFreeStarted) > handsFreeCap {
             handsFreeCapped = true
             log("hands-free cap (\(Int(handsFreeCap))s): releasing key")
             dictationKey.endNow()
         }
-        if dictationKey.isDown && !holdCapped && talkActive && now.timeIntervalSince(holdStarted) > holdCap {
+        if dictationKey.isDown && !holdCapped && !activeTalkers.isEmpty
+            && now.timeIntervalSince(holdStarted) > holdCap {
             holdCapped = true
             log("hold cap (\(Int(holdCap))s): releasing key")
             dictationKey.endNow()
         }
-        // Device vanished mid-talk (reboot, out of range): never leave the key held.
-        if dictationKey.isActive && now.timeIntervalSince(lastAudio) > 1.5 {
-            log("talk aborted: no audio for 1.5s")
-            dictationKey.endNow()
-            talkActive = false
-        }
-        if rejectedPackets > 0 {
-            log("rejected \(rejectedPackets) unauthenticated/invalid packet(s)")
-            rejectedPackets = 0
-        } else {
-            unknownDeviceLogged = false
-        }
-        if replayDrops > 0 {
-            log("dropped \(replayDrops) replayed/out-of-order audio packet(s)")
-            replayDrops = 0
-        }
+        for session in sessions { session.tick(now: now) }
         // Device powered off / out of range: put the Mac's previous default input back.
         if inputSwitchedToFlowMic && now.timeIntervalSince(lastHeard) > 8 {
             restorePreviousInput()
         }
-        // Re-resolve flowmic.local if the device went quiet (reboot, new DHCP lease).
-        if connection == nil || (now.timeIntervalSince(lastHeard) > 5 && now.timeIntervalSince(connectionStarted) > 5) {
-            if connection != nil { log("device silent for 5s; re-resolving \(deviceHost)") }
-            connect()
-        }
-        sendSubscribe()
     }
 
     /// Posts Return once the dictation key is released, then waits `enterDelay` for the
@@ -717,31 +853,165 @@ final class Receiver: @unchecked Sendable {
         }
     }
 
-    private func allowStart(at now: Date) -> Bool {
+    func allowStart(at now: Date) -> Bool {
         startTimes.removeAll { now.timeIntervalSince($0) > 60 }
         guard startTimes.count < startLimit else { return false }
         startTimes.append(now)
         return true
     }
 
-    private func sessionKey(forDeviceNonce dn: Data, devEphPub: Data) -> SymmetricKey? {
-        guard devEphPub.count == pubKeySize, devEphPub.first == 0x04,
-              let devEphKey = try? P256.KeyAgreement.PublicKey(x963Representation: devEphPub),
-              let shared = try? macEphKey.sharedSecretFromKeyAgreement(with: devEphKey) else {
-            return nil
+    /// A session restarted its talk without an end flag. Never cancel another active device;
+    /// only release the key if this was the last active talker.
+    func talkRestart(session: Receiver) {
+        let id = ObjectIdentifier(session)
+        let wasActive = activeTalkers.removeValue(forKey: id) != nil
+        activeHandsFree.remove(id)
+        if wasActive && activeTalkers.isEmpty {
+            if dictationKey.isActive { dictationKey.endNow() }
+            resetCaps()
         }
-        let ikm = shared.withUnsafeBytes { Data($0) }
-        return HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: ikm),
-                                      salt: clientNonce + dn, info: sessionInfo, outputByteCount: 32)
     }
 
-    private func noteHeard() {
+    func talkAccepted(session: Receiver, at now: Date) {
+        let id = ObjectIdentifier(session)
+        let wasEmpty = activeTalkers.isEmpty
+        activeTalkers[id] = session
+        if wasEmpty {
+            holdStarted = now
+            handsFreeStarted = .distantPast
+            holdCapped = false
+            handsFreeCapped = false
+            activeHandsFree.removeAll()
+            dictationKey.press()
+            log("talk start [\(session.device.label)]")
+        } else {
+            log("talk mixing [\(session.device.label)]: \(activeTalkers.count) active device(s)")
+        }
+    }
+
+    func noteHandsFree(session: Receiver, at now: Date) {
+        let id = ObjectIdentifier(session)
+        guard activeTalkers[id] != nil, !session.talkRejected, !handsFreeCapped else { return }
+        activeHandsFree.insert(id)
+        if !dictationKey.handsFree {
+            dictationKey.enterHandsFree()
+            handsFreeStarted = now
+            log("hands-free on [\(session.device.label)]")
+        }
+    }
+
+    func talkEnded(session: Receiver, at now: Date) {
+        let id = ObjectIdentifier(session)
+        let wasActive = activeTalkers.removeValue(forKey: id) != nil
+        activeHandsFree.remove(id)
+        let secs = now.timeIntervalSince(session.talkStarted)
+        let peakDB = 20 * log10(max(Double(session.talkPeak), 1) / 32768)
+        let stats = String(format: "%.1fs, %d packets, %d lost, %d underruns, peak %.1f dBFS",
+                           secs, session.talkPackets, session.talkLost,
+                           session.stream.underrunCount, peakDB)
+        log("talk end [\(session.device.label)]: \(stats)")
+        if wasActive && activeTalkers.isEmpty {
+            if holdCapped || handsFreeCapped {
+                dictationKey.endNow()
+            } else {
+                var drainSeconds: TimeInterval = 0
+                for s in sessions { drainSeconds = max(drainSeconds, s.stream.drain()) }
+                dictationKey.end(after: drainSeconds + 0.3)
+            }
+            activeHandsFree.removeAll()
+            resetCaps()
+        }
+    }
+
+    /// A session stopped sending audio mid-talk (reboot, out of range): detach only that
+    /// session; keep the key for other active talkers.
+    func sessionAudioTimedOut(_ session: Receiver) {
+        let id = ObjectIdentifier(session)
+        let wasActive = activeTalkers.removeValue(forKey: id) != nil
+        activeHandsFree.remove(id)
+        session.talkActive = false
+        session.talkRejected = false
+        if !wasActive {
+            if activeTalkers.isEmpty { resetCaps() }
+            return
+        }
+        if !activeTalkers.isEmpty {
+            log("talk dropped: no audio for 1.5s [\(session.device.label)]")
+            return
+        }
+        if dictationKey.isActive {
+            log("talk aborted: no audio for 1.5s [\(session.device.label)]")
+            dictationKey.endNow()
+        }
+        activeHandsFree.removeAll()
+        resetCaps()
+    }
+
+    /// New ACK session for one device: reset only that session; if it was the sole active
+    /// talker release the key, otherwise keep the key held for the remaining talkers.
+    func sessionRebooted(_ session: Receiver) {
+        let id = ObjectIdentifier(session)
+        let wasActive = activeTalkers.removeValue(forKey: id) != nil
+        activeHandsFree.remove(id)
+        session.talkActive = false
+        session.talkRejected = false
+        if wasActive && activeTalkers.isEmpty {
+            if dictationKey.isActive { dictationKey.endNow() }
+            returnQueued = false
+            activeHandsFree.removeAll()
+            resetCaps()
+        }
+    }
+
+    func handleEnter(session: Receiver) {
+        let label = session.device.label
+        if !activeTalkers.isEmpty {
+            // Safety net for an ENTER that raced with a recording: PLUS while recording cancels.
+            log("enter during recording -> cancel [\(label)]")
+            cancelAllActiveSessions()
+            dictationKey.cancelNow()
+        } else if dictationKey.isActive {
+            log("enter queued (dictation active) [\(label)]")
+            queueEnterReturn()
+        } else {
+            dictationKey.tapReturn()
+            log("enter [\(label)]")
+        }
+    }
+
+    func handleCancel(from session: Receiver) {
+        cancelAllActiveSessions()
+        dictationKey.cancelNow()
+        log("cancel (Escape) [\(session.device.label)]")
+    }
+
+    private func cancelAllActiveSessions() {
+        for session in sessions {
+            session.talkActive = false
+            session.talkRejected = false
+            session.stream.reset()
+        }
+        activeTalkers.removeAll()
+        activeHandsFree.removeAll()
+        resetCaps()
+        returnQueued = false
+    }
+
+    private func resetCaps() {
+        holdCapped = false
+        handsFreeCapped = false
+        holdStarted = .distantPast
+        handsFreeStarted = .distantPast
+    }
+
+    func noteHeard(_ session: Receiver) {
         let now = Date()
-        if now.timeIntervalSince(lastHeard) > 5 {
-            log("device connected")
+        let gap = now.timeIntervalSince(lastHeard) > 5
+        lastHeard = now
+        if (!inputSwitchedToFlowMic && !inputAlreadyFlowMic) || gap {
+            if gap { log("device connected [\(session.device.label)] (\(session.device.host))") }
             activateFlowMicInput()
         }
-        lastHeard = now
     }
 
     private func loadPreviousInputUID() -> String? {
@@ -754,9 +1024,15 @@ final class Receiver: @unchecked Sendable {
         guard let flowMic = deviceID(forUID: inputDeviceUID),
               let current = defaultInputDeviceID(),
               let currentUID = audioDeviceUID(current) else { return }
-        guard current != flowMic else { return }
+        guard current != flowMic else {
+            // Flow Mic was already selected (user choice or a prior switch): don't claim
+            // ownership, so we never restore over it, but don't re-query CoreAudio per packet.
+            inputAlreadyFlowMic = true
+            return
+        }
         previousInputUID = currentUID
         inputSwitchedToFlowMic = true
+        inputAlreadyFlowMic = false
         if ensureSecretsDir() {
             _ = writeSecretFile(inputRestorePath, Data(currentUID.utf8))
         }
@@ -774,6 +1050,7 @@ final class Receiver: @unchecked Sendable {
         guard inputSwitchedToFlowMic else { return }
         let saved = previousInputUID ?? loadPreviousInputUID()
         inputSwitchedToFlowMic = false
+        inputAlreadyFlowMic = false
         previousInputUID = nil
         var restored = false
         if let saved, let device = deviceID(forUID: saved), setDefaultInputDevice(device) {
@@ -786,17 +1063,109 @@ final class Receiver: @unchecked Sendable {
         unlink(inputRestorePath)
         if !restored { log("auto-input: could not restore previous input") }
     }
+}
+
+/// One paired device's protocol v4 session: its own connection, ephemeral key, sequences and
+/// audio stream. Runs entirely on `hub.queue`.
+final class Receiver: @unchecked Sendable {
+    unowned let hub: ReceiverHub
+    let device: PairedDevice
+    let stream = AudioStream()
+    private let clientNonce: Data
+    private let macEphKey: P256.KeyAgreement.PrivateKey
+    private let macEphPub: Data
+    private var unknownDeviceLogged = false
+    private var lastAudio = Date.distantPast
+    private var connection: NWConnection?
+    private var connectionStarted = Date.distantPast
+    private var lastHeard = Date.distantPast  // any authenticated packet from this device
+    private var lastResolveLog = Date.distantPast
+    private var lastEnterSeq: UInt32?
+    private var subscribeSeq: UInt32 = 0
+    private var sessionKey: SymmetricKey?
+    private var deviceNonce: Data?
+    private var lastAckSeq: UInt32?
+    private var lastAudioSeq: UInt32?
+    private var lastCancelSeq: UInt32?
+    private var rejectedPackets = 0
+    private var replayDrops = 0
+    var talkPackets = 0
+    var talkLost = 0
+    var talkStarted = Date()
+    var talkPeak: Int16 = 0
+    private var lastStatus = ""
+    var talkActive = false
+    var talkRejected = false
+
+    init(hub: ReceiverHub, device: PairedDevice) {
+        self.hub = hub
+        self.device = device
+        self.clientNonce = Data((0..<clientNonceSize).map { _ in UInt8.random(in: 0...255) })
+        let eph = P256.KeyAgreement.PrivateKey()
+        self.macEphKey = eph
+        self.macEphPub = eph.publicKey.x963Representation
+    }
+
+    func shutdown() {
+        connection?.cancel()
+        connection = nil
+        hub.mixer.remove(stream)
+        stream.reset()
+    }
+
+    func tick(now: Date) {
+        // Device vanished mid-talk (reboot, out of range): never leave the key held.
+        if talkActive && now.timeIntervalSince(lastAudio) > 1.5 {
+            hub.sessionAudioTimedOut(self)
+        }
+        if rejectedPackets > 0 {
+            log("rejected \(rejectedPackets) unauthenticated/invalid packet(s)")
+            rejectedPackets = 0
+        } else {
+            unknownDeviceLogged = false
+        }
+        if replayDrops > 0 {
+            log("dropped \(replayDrops) replayed/out-of-order audio packet(s)")
+            replayDrops = 0
+        }
+        // Re-resolve the device host if it went quiet (reboot, new DHCP lease).
+        if connection == nil || (now.timeIntervalSince(lastHeard) > 5 && now.timeIntervalSince(connectionStarted) > 5) {
+            if connection != nil && now.timeIntervalSince(lastResolveLog) > 60 {
+                lastResolveLog = now
+                log("device silent for 5s; re-resolving \(device.host) [\(device.label)]")
+            }
+            connect()
+        }
+        sendSubscribe()
+    }
+
+    private func sessionKey(forDeviceNonce dn: Data, devEphPub: Data) -> SymmetricKey? {
+        guard devEphPub.count == pubKeySize, devEphPub.first == 0x04,
+              let devEphKey = try? P256.KeyAgreement.PublicKey(x963Representation: devEphPub),
+              let shared = try? macEphKey.sharedSecretFromKeyAgreement(with: devEphKey) else {
+            return nil
+        }
+        let ikm = shared.withUnsafeBytes { Data($0) }
+        return HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: ikm),
+                                      salt: clientNonce + dn, info: sessionInfo, outputByteCount: 32)
+    }
+
+    private func noteHeard() {
+        lastHeard = Date()
+        hub.noteHeard(self)
+    }
 
     private func connect() {
         connection?.cancel()
-        let conn = NWConnection(host: .init(deviceHost), port: .init(rawValue: devicePort)!, using: .udp)
-        conn.stateUpdateHandler = { state in
+        let conn = NWConnection(host: .init(device.host), port: .init(rawValue: devicePort)!, using: .udp)
+        conn.stateUpdateHandler = { [device] state in
             switch state {
-            case .failed(let error), .waiting(let error): log("connection \(state): \(error)")
+            case .failed(let error), .waiting(let error):
+                log("connection [\(device.label)] \(state): \(error)")
             default: break
             }
         }
-        conn.start(queue: queue)
+        conn.start(queue: hub.queue)
         connection = conn
         connectionStarted = Date()
         receive(on: conn)
@@ -814,10 +1183,10 @@ final class Receiver: @unchecked Sendable {
         transcript.append(header)
         transcript.append(clientNonce)
         transcript.append(macEphPub)
-        transcript.append(macPub)
+        transcript.append(hub.macPub)
         let sig: P256.Signing.ECDSASignature
         do {
-            sig = try macKey.signature(for: transcript)
+            sig = try hub.macKey.signature(for: transcript)
         } catch {
             log("signing subscribe failed: \(error)")
             return
@@ -829,7 +1198,7 @@ final class Receiver: @unchecked Sendable {
         var packet = header
         packet.append(clientNonce)
         packet.append(macEphPub)
-        packet.append(macPub)
+        packet.append(hub.macPub)
         packet.append(sigField)
         guard packet.count == subscribePacketSize else {
             log("internal error: subscribe packet is \(packet.count) bytes, expected \(subscribePacketSize)")
@@ -906,21 +1275,17 @@ final class Receiver: @unchecked Sendable {
             transcript.append(macEphPub)
             transcript.append(devEphPub)
             transcript.append(devPub)
-            transcript.append(macPub)
+            transcript.append(hub.macPub)
             guard devKey.isValidSignature(sig, for: transcript) else {
                 rejectedPackets += 1
                 return
             }
             // Pinning is established over trusted USB (scripts/pair-device.sh writes
-            // ~/.config/flowmic/device_pub); never TOFU over Wi-Fi.
-            guard let pinned = pinnedDevicePub else {
-                rejectedPackets += 1
-                return
-            }
-            guard constantTimeEqual(devPub, pinned) else {
+            // ~/.config/flowmic/device_pub or devices/<id>/device_pub); never TOFU over Wi-Fi.
+            guard constantTimeEqual(devPub, device.pub) else {
                 rejectedPackets += 1
                 if !unknownDeviceLogged {
-                    log("rejected: unknown device \(fingerprint(devPub)) (pinned \(fingerprint(pinned)))")
+                    log("rejected: unknown device \(fingerprint(devPub)) (pinned \(fingerprint(device.pub)))")
                     unknownDeviceLogged = true
                 }
                 return
@@ -932,24 +1297,19 @@ final class Receiver: @unchecked Sendable {
             deviceNonce = dn
             lastAckSeq = seq
             if firstSession {
-                log("session authenticated")
-                activateFlowMicInput()
+                log("session authenticated [\(device.label)]")
                 // New device boot/session: its audio sequence restarts at 0, and an old
                 // talk belongs to the previous session.
                 lastAudioSeq = nil
                 lastEnterSeq = nil
                 lastCancelSeq = nil
-                returnQueued = false
-                if talkActive || dictationKey.isActive {
-                    dictationKey.endNow()
-                    talkActive = false
-                }
-                jitter.reset()
+                hub.sessionRebooted(self)
+                stream.reset()
             }
             noteHeard()
             let status = "battery \(battery == 255 ? "?" : "\(battery)%")\(flags & flagCharging != 0 ? " (charging)" : "")"
             if status != lastStatus {
-                log(status)
+                log("[\(device.label)] \(status)")
                 lastStatus = status
             }
         case .audio:
@@ -982,34 +1342,25 @@ final class Receiver: @unchecked Sendable {
             if flags & flagStart != 0 {
                 if talkActive {
                     log("talk restart without end")
-                    dictationKey.endNow()
+                    hub.talkRestart(session: self)
                 }
-                jitter.reset()
+                stream.reset()
                 talkPackets = 0
                 talkLost = 0
                 talkStarted = now
                 talkPeak = 0
                 talkActive = true
-                holdCapped = false
-                handsFreeCapped = false
-                handsFreeStarted = .distantPast
-                if allowStart(at: now) {
+                if hub.allowStart(at: now) {
                     talkRejected = false
-                    holdStarted = now
-                    dictationKey.press()
-                    log("talk start")
+                    hub.talkAccepted(session: self, at: now)
                 } else {
                     talkRejected = true
-                    log("talk rate limited (\(startLimit)/min): ignoring start")
+                    log("talk rate limited (\(hub.startLimit)/min): ignoring start [\(device.label)]")
                 }
             }
             lastAudio = now
-            if flags & flagHandsFree != 0 && flags & flagEnd == 0 && !talkRejected && !handsFreeCapped {
-                if !dictationKey.handsFree {
-                    dictationKey.enterHandsFree()
-                    handsFreeStarted = now
-                    log("hands-free on")
-                }
+            if flags & flagHandsFree != 0 && flags & flagEnd == 0 && !talkRejected {
+                hub.noteHandsFree(session: self, at: now)
             }
             talkPackets += 1
             plain.withUnsafeBytes { raw in
@@ -1017,20 +1368,12 @@ final class Receiver: @unchecked Sendable {
                     let s = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i, as: Int16.self))
                     talkPeak = max(talkPeak, s == .min ? .max : abs(s))
                 }
-                jitter.push(raw)
+                stream.push(raw)
             }
             if flags & flagEnd != 0 {
-                if !talkRejected {
-                    if holdCapped || handsFreeCapped { dictationKey.endNow() }
-                    else { dictationKey.end(after: jitter.drain() + 0.3) }
-                }
+                hub.talkEnded(session: self, at: now)
                 talkActive = false
                 talkRejected = false
-                holdCapped = false
-                let secs = now.timeIntervalSince(talkStarted)
-                let peakDB = 20 * log10(max(Double(talkPeak), 1) / 32768)
-                log(String(format: "talk end: %.1fs, %d packets, %d lost, %d underruns, peak %.1f dBFS",
-                           secs, talkPackets, talkLost, jitter.underruns, peakDB))
             }
         case .enter:
             guard data.count == enterPacketSize, let key = sessionKey else {
@@ -1052,22 +1395,7 @@ final class Receiver: @unchecked Sendable {
             }
             lastEnterSeq = seq
             noteHeard()
-            if talkActive {
-                // Safety net for an ENTER that raced with a recording: PLUS while recording cancels.
-                log("enter during recording -> cancel")
-                returnQueued = false
-                talkActive = false
-                holdCapped = false
-                handsFreeCapped = false
-                talkRejected = false
-                dictationKey.cancelNow()
-            } else if dictationKey.isActive {
-                log("enter queued (dictation active)")
-                queueEnterReturn()
-            } else {
-                dictationKey.tapReturn()
-                log("enter")
-            }
+            hub.handleEnter(session: self)
         case .cancel:
             guard data.count == cancelPacketSize, let key = sessionKey else {
                 rejectedPackets += 1
@@ -1088,13 +1416,7 @@ final class Receiver: @unchecked Sendable {
             }
             lastCancelSeq = seq
             noteHeard()
-            returnQueued = false
-            talkActive = false
-            holdCapped = false
-            handsFreeCapped = false
-            talkRejected = false
-            dictationKey.cancelNow()
-            log("cancel (Escape)")
+            hub.handleCancel(from: self)
         case .subscribe:
             break
         }
@@ -1129,26 +1451,28 @@ guard macPub.count == pubKeySize, macPub.first == 0x04 else {
     exit(1)
 }
 let macFingerprint = fingerprint(macPub)
-guard let pinnedDevicePub = loadPinnedDevicePub() else {
-    log("fatal: no paired device; run ./scripts/pair-device.sh over USB (expected \(secretsDir)/device_pub)")
+let devices = loadPairedDevices()
+guard !devices.isEmpty else {
+    log("fatal: no paired device; run ./scripts/pair-device.sh over USB (expected \(secretsDir)/devices/<id>/device_pub or \(secretsDir)/device_pub)")
     exit(1)
 }
-log("computer identity \(macFingerprint); pinned device \(fingerprint(pinnedDevicePub))")
-let clientNonce = Data((0..<clientNonceSize).map { _ in UInt8.random(in: 0...255) })
-let jitter = JitterBuffer()
-let outputUnit = startOutput(device: feed, jitter: jitter)
-let receiver = Receiver(jitter: jitter, clientNonce: clientNonce,
-                        macKey: macKey, macPub: macPub, pinnedDevicePub: pinnedDevicePub)
-receiver.start()
+log("computer identity \(macFingerprint); loaded \(devices.count) paired device(s)")
+for d in devices {
+    log("paired device \(d.label): host \(d.host), fingerprint \(fingerprint(d.pub))")
+}
+let hub = ReceiverHub(devices: devices, macKey: macKey, macPub: macPub)
+let outputUnit = startOutput(device: feed, mixer: hub.mixer)
+hub.start()
 
 // Release a held dictation key before exiting on SIGINT/SIGTERM.
 var signalSources: [DispatchSourceSignal] = []
 for sig in [SIGINT, SIGTERM] {
     signal(sig, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-    source.setEventHandler { receiver.stop { exit(0) } }
+    source.setEventHandler { hub.stop { exit(0) } }
     source.resume()
     signalSources.append(source)
 }
-log("flowmic receiver running; subscribing to \(deviceHost):\(devicePort) (protocol v4, mutual pinned ECDH + AES-256-GCM); dictation key \(receiver.dictationKeyEnabled ? "Fn" : "off")")
+let hosts = devices.map { "\($0.host):\(devicePort)" }.joined(separator: ", ")
+log("flowmic receiver running; subscribing to \(hosts) (protocol v4, mutual pinned ECDH + AES-256-GCM); dictation key \(hub.dictationKeyEnabled ? "Fn" : "off")")
 dispatchMain()
