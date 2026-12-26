@@ -24,6 +24,7 @@
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
@@ -992,6 +993,10 @@ static void ui_task(void *arg) {
     s_lum = heap_caps_malloc(LCD_W * LCD_H, MALLOC_CAP_8BIT);
     s_persist = heap_caps_calloc(LCD_W * LCD_H, 1, MALLOC_CAP_8BIT);
     assert(s_lum && s_persist);
+    ESP_LOGI(TAG, "heap after UI buffers: internal free %u KB (largest %u KB), psram free %u KB",
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
     // Green phosphor ramp: #030B05 (background) -> #72FF85 (primary), gamma 1.55.
     for (int i = 0; i < 64; i++) {
         const float t = (float)i / 63.0f;

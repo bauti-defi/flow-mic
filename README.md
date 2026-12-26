@@ -39,6 +39,21 @@ incoming connections".
 
 ## Install
 
+Fresh device (or one you wiped)? From a clean machine, the whole path is:
+
+```sh
+git clone https://github.com/bauti-defi/esp-mic.git
+cd esp-mic
+./scripts/setup-wifi.sh                 # writes your Wi-Fi + PSK to ~/.config/espmic (outside repo)
+./scripts/flash-firmware.sh --erase     # optional --erase wipes a used/new device first
+./mac/driver/build.sh && ./mac/driver/install.sh
+./mac/install-receiver.sh
+```
+
+The firmware is built **per user** because your Wi-Fi password and PSK are compiled into it — never
+share a built `.bin` or your `~/.config/espmic` directory. The sections below explain each step,
+including how to install ESP-IDF and grant the macOS permissions.
+
 ### 1. ESP-IDF (one time)
 
 ```sh
@@ -74,20 +89,30 @@ typing them.
 
 ### 4. Build and flash the firmware
 
+The helper script handles ESP-IDF loading, port detection and (optionally) wiping the device:
+
+```sh
+./scripts/flash-firmware.sh                  # build and flash
+./scripts/flash-firmware.sh --erase          # wipe flash first (new/blank or factory reset)
+./scripts/flash-firmware.sh /dev/cu.usbmodemXXXX   # pick the port explicitly
+```
+
+Or run ESP-IDF directly:
+
 ```sh
 cd firmware
 . ~/esp/esp-idf/export.sh
+idf.py set-target esp32s3   # only needed on a fresh checkout without firmware/sdkconfig
 idf.py build
 idf.py -p /dev/cu.usbmodemXXXX flash
 ```
 
 To watch the device log, run `idf.py -p /dev/cu.usbmodemXXXX monitor` (Ctrl-] exits). Opening the
-serial port resets the board.
+serial port resets the board. If you flash over a previously built firmware and changed
+`sdkconfig.defaults`, delete `firmware/sdkconfig` so the defaults are applied again.
 
-If you built this firmware before the protocol v2 / AES fixes, delete `firmware/sdkconfig` and let
-`idf.py` regenerate it so `sdkconfig.defaults` is applied (`CONFIG_MBEDTLS_AES_USE_INTERRUPT=n`).
-Firmware and receiver speak protocol v2 only and are not compatible with v1; update and reflash
-both together.
+Firmware and receiver speak protocol v3 only (mutual pinned handshake); they are not compatible
+with v2. Update and reflash both together.
 
 ### 5. Install the virtual microphone (Mac)
 
@@ -256,10 +281,15 @@ removes only the receiver agent.
 ## Layout
 
 ```
-firmware/         ESP-IDF project (main/main.c); dependencies pinned in dependencies.lock
+firmware/         ESP-IDF project (main/main.c, wakeword.c, identity.c); dependencies pinned in dependencies.lock
 mac/driver/       builds and installs the Waveshare Mic virtual device (BlackHole, pinned)
 mac/receiver/     Swift receiver: UDP -> virtual device, button -> Fn
 mac/install-receiver.sh
-scripts/setup-wifi.sh
+scripts/setup-wifi.sh        writes ~/.config/espmic secrets (outside repo)
+scripts/flash-firmware.sh    one-command build + erase/flash
 scripts/uninstall.sh
+tools/wakeword/   TTS data generator, training script, host inference parity test
+docs/             protocol v3 spec
+SECURITY.md       local/LAN exposure audit and notes
+REQUESTS.md       recent operator requests and status
 ```
