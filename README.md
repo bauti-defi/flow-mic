@@ -195,7 +195,9 @@ new identity and requires granting again.
 
 ### 7. Wispr Flow
 
-- Settings → Microphone → **Flow Mic**.
+- Settings → Microphone → **Auto-detect**. The receiver switches the macOS default input to
+  **Flow Mic** when the device authenticates/connects and restores the previous default after 8 s
+  without device packets or when the receiver stops, so auto-detect follows the device on and off.
 - Keep the push-to-talk shortcut at its default (**Fn**).
 
 To use the device as a plain microphone without Wispr, run the receiver with
@@ -343,7 +345,9 @@ The firmware defaults to the Waveshare ESP32-S3-Touch-LCD-1.54 pinout. To port i
   launchctl kickstart -k gui/$(id -u)/com.flowmic.receiver
   ```
   The log must not say `Accessibility permission missing` after that.
-- **Wispr records the wrong mic.** Select **Flow Mic** in Wispr's settings.
+- **Wispr records the wrong mic.** In Wispr Flow → Settings → Microphone choose **Auto-detect**
+  (the receiver selects Flow Mic as the system default input while the device is connected; the
+  log shows `system input -> Flow Mic` / `system input restored`) or select **Flow Mic** explicitly.
 - **Silence in recordings.** Run `system_profiler SPAudioDataType | grep -A5 "Flow Mic"`. If
   nothing shows, re-run `mac/driver/install.sh`.
 - **Bench test without pressing buttons.** `idf.py -DFLOWMIC_SELFTEST=1 build flash` simulates a
@@ -458,7 +462,8 @@ private key, the paired computer's **public** key, and provisioned Wi-Fi passwor
 NVS because the device must remember them); it contains no computer private key, audio, dictated
 text, or PSK. Anyone with the device can connect it to another Mac and pair it, which also stops
 your Mac from authenticating until you re-pair. Treat `~/.config/flowmic` as secret (it holds
-`mac_key`; `device_pub` is public, and the pending Wi-Fi queue is transient). An attacker with the
+`mac_key`; `device_pub` is public, and the transient Wi-Fi queue and `input_restore_uid` fallback
+UID are not secrets). An attacker with the
 device's flash contents could impersonate the device to your Mac (device private key) and read
 Wi-Fi credentials; rotate Wi-Fi if the device is lost. Without USB access, an on-path Wi-Fi
 attacker can only drop/duplicate/reorder UDP packets (DoS); handshake signatures + USB pins prevent

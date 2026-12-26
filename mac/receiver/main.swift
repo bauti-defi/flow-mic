@@ -14,6 +14,7 @@ import Network
 import os
 
 let feedDeviceUID = "FlowMic_2_UID"
+let inputDeviceUID = "FlowMic_UID"
 let deviceHost = ProcessInfo.processInfo.environment["FLOWMIC_HOST"] ?? "flowmic.local"
 let devicePort: UInt16 = 47800
 let sampleRate = 48000.0
@@ -45,6 +46,7 @@ let cancelPacketSize = 12 + 16  // header || GCM tag over empty plaintext
 let sessionInfo = Data("flowmic v4 session".utf8)
 
 let secretsDir = ProcessInfo.processInfo.environment["FLOWMIC_SECRETS_DIR"] ?? (NSHomeDirectory() + "/.config/flowmic")
+let inputRestorePath = secretsDir + "/input_restore_uid"
 
 func fingerprint(_ pub: Data) -> String {
     SHA256.hash(data: pub).prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -337,6 +339,42 @@ func check(_ status: OSStatus, _ what: String) {
     }
 }
 
+func defaultInputDeviceID() -> AudioDeviceID? {
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    var device = AudioDeviceID(kAudioObjectUnknown)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    let status = AudioObjectGetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device)
+    return status == noErr && device != kAudioObjectUnknown ? device : nil
+}
+
+func audioDeviceUID(_ device: AudioDeviceID) -> String? {
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDeviceUID,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    var value: CFString = "" as CFString
+    var size = UInt32(MemoryLayout<CFString>.size)
+    let status = withUnsafeMutablePointer(to: &value) {
+        AudioObjectGetPropertyData(device, &address, 0, nil, &size, $0)
+    }
+    return status == noErr ? value as String : nil
+}
+
+func setDefaultInputDevice(_ device: AudioDeviceID) -> Bool {
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    var dev = device
+    return AudioObjectSetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+        UInt32(MemoryLayout<AudioDeviceID>.size), &dev) == noErr
+}
+
 let renderCallback: AURenderCallback = { refCon, _, _, _, frames, ioData in
     let jitter = Unmanaged<JitterBuffer>.fromOpaque(refCon).takeUnretainedValue()
     guard let ioData else { return noErr }
@@ -570,6 +608,8 @@ final class Receiver: @unchecked Sendable {
     private var handsFreeCapped = false
     private var talkRejected = false
     private var startTimes: [Date] = []
+    private var inputSwitchedToFlowMic = false
+    private var previousInputUID: String?
 
     init(jitter: JitterBuffer, clientNonce: Data,
          macKey: P256.Signing.PrivateKey, macPub: Data, pinnedDevicePub: Data?) {
@@ -588,6 +628,12 @@ final class Receiver: @unchecked Sendable {
     var dictationKeyEnabled: Bool { dictationKey.enabled }
 
     func start() {
+        // Resume ownership of an automatic input switch left by a crashed/restarted process.
+        if let saved = loadPreviousInputUID(), let current = defaultInputDeviceID(),
+           audioDeviceUID(current) == inputDeviceUID {
+            inputSwitchedToFlowMic = true
+            previousInputUID = saved
+        }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: 0.5)
         timer.setEventHandler { [weak self] in self?.tick() }
@@ -598,6 +644,7 @@ final class Receiver: @unchecked Sendable {
     /// Release the dictation key (shutdown path). Runs on the receiver queue.
     func stop(then done: @escaping () -> Void) {
         queue.async { [self] in
+            restorePreviousInput()
             dictationKey.endNow()
             queue.asyncAfter(deadline: .now() + DictationKey.tapGap * 4, execute: done)
         }
@@ -631,6 +678,10 @@ final class Receiver: @unchecked Sendable {
         if replayDrops > 0 {
             log("dropped \(replayDrops) replayed/out-of-order audio packet(s)")
             replayDrops = 0
+        }
+        // Device powered off / out of range: put the Mac's previous default input back.
+        if inputSwitchedToFlowMic && now.timeIntervalSince(lastHeard) > 8 {
+            restorePreviousInput()
         }
         // Re-resolve flowmic.local if the device went quiet (reboot, new DHCP lease).
         if connection == nil || (now.timeIntervalSince(lastHeard) > 5 && now.timeIntervalSince(connectionStarted) > 5) {
@@ -686,8 +737,54 @@ final class Receiver: @unchecked Sendable {
 
     private func noteHeard() {
         let now = Date()
-        if now.timeIntervalSince(lastHeard) > 5 { log("device connected") }
+        if now.timeIntervalSince(lastHeard) > 5 {
+            log("device connected")
+            activateFlowMicInput()
+        }
         lastHeard = now
+    }
+
+    private func loadPreviousInputUID() -> String? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: inputRestorePath)),
+              let uid = String(data: data, encoding: .utf8), !uid.isEmpty else { return nil }
+        return uid
+    }
+
+    private func activateFlowMicInput() {
+        guard let flowMic = deviceID(forUID: inputDeviceUID),
+              let current = defaultInputDeviceID(),
+              let currentUID = audioDeviceUID(current) else { return }
+        guard current != flowMic else { return }
+        previousInputUID = currentUID
+        inputSwitchedToFlowMic = true
+        if ensureSecretsDir() {
+            _ = writeSecretFile(inputRestorePath, Data(currentUID.utf8))
+        }
+        if setDefaultInputDevice(flowMic) {
+            log("system input -> Flow Mic")
+        } else {
+            log("auto-input: failed to select Flow Mic")
+            inputSwitchedToFlowMic = false
+            previousInputUID = nil
+            unlink(inputRestorePath)
+        }
+    }
+
+    private func restorePreviousInput() {
+        guard inputSwitchedToFlowMic else { return }
+        let saved = previousInputUID ?? loadPreviousInputUID()
+        inputSwitchedToFlowMic = false
+        previousInputUID = nil
+        var restored = false
+        if let saved, let device = deviceID(forUID: saved), setDefaultInputDevice(device) {
+            restored = true
+            log("system input restored")
+        } else if let builtin = deviceID(forUID: "BuiltInMicrophoneDevice"), setDefaultInputDevice(builtin) {
+            restored = true
+            log("system input restored (built-in mic)")
+        }
+        unlink(inputRestorePath)
+        if !restored { log("auto-input: could not restore previous input") }
     }
 
     private func connect() {
@@ -836,6 +933,7 @@ final class Receiver: @unchecked Sendable {
             lastAckSeq = seq
             if firstSession {
                 log("session authenticated")
+                activateFlowMicInput()
                 // New device boot/session: its audio sequence restarts at 0, and an old
                 // talk belongs to the previous session.
                 lastAudioSeq = nil

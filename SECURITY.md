@@ -61,7 +61,8 @@ Audit date: 2026-12-26. What the project exposes on the Mac and on the LAN, and 
   `~/.config/flowmic/wifi_networks` pending queue (deleted after successful USB provisioning) are
   mode `0600` inside a `0700` directory. Wi-Fi passwords are sent over trusted USB serial and
   stored in device NVS; none are compiled into firmware. No PSK exists. Secrets are never logged or
-  committed to git (history audited).
+  committed to git (history audited). The transient `~/.config/flowmic/input_restore_uid` records
+  the previous default input UID while the receiver has Flow Mic selected; it is deleted on restore.
 - **Logs:** `~/Library/Logs/flowmic.log` contains event logs only (no keys, Wi-Fi credentials, or
   audio).
 

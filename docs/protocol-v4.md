@@ -139,7 +139,8 @@ Trusted USB serial console commands (no Wi-Fi password is compiled into firmware
   wake-word setting. No computer private key or shared secret.
 - Device NVS `"wifi"`: SSID/password (required to remember networks). Not in firmware.
 - Mac `~/.config/flowmic` (0700; files 0600): `mac_key` (private), `device_pub` (pinned
-  public), transient `wifi_networks` pending queue (deleted after USB provisioning). No PSK.
+  public), transient `wifi_networks` pending queue (deleted after USB provisioning), and transient
+  `input_restore_uid` fallback UID (deleted when the system input is restored). No PSK.
 
 ## Reset and re-pairing
 

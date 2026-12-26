@@ -23,6 +23,7 @@ names, and local machine paths are intentionally not recorded here.
 | 13 | Header icon showing the authenticated link to the computer | Done | `ui_link_icon` in `firmware/main/main.c` |
 | 14 | Rename the project to a clearer non-confusing name; keep local machine/device state minimal | Done | Flow Mic / `flowmic` / `flow-mic` across firmware, receiver, driver, scripts, docs, LaunchAgent, mDNS, and config paths; clean clone/install dogfood |
 | 15 | Standard network security (encrypted link, no MITM/sniffing) and device stores no sensitive Mac data | Done | protocol v4: USB-pinned identities (`scripts/pair-device.sh`), ephemeral P-256 ECDH + HKDF-SHA256, AES-256-GCM all packets, distinct IV prefixes (CANCEL `'A','X'`), WPA2+ threshold/PMF; device stores only its own key, computer public key, and Wi-Fi creds; no PSK |
+| 16 | Select Flow Mic automatically in Wispr Flow when the device is synced, connected, and on | Done | `mac/receiver/main.swift` switches the macOS default input to `Flow Mic` on an authenticated session/device connect and restores the previous input after 8 s without packets or on shutdown; `README.md` documents Wispr Flow Auto-detect |
 
 ## Notes
 
