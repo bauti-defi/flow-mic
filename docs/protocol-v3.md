@@ -2,16 +2,19 @@
 
 v3 replaces v2. Goal: the computer only accepts the **paired device**, and the device only accepts
 the **paired computer**, even though the UDP port and mDNS name are visible on the LAN. The PSK still
-protects the session key and transport; ECDSA P-256 identity keys provide explicit pinning and
-pairing approval. All integers little-endian. All multi-byte fields are fixed-size as below.
+protects the session key and transport; ECDSA P-256 identity keys provide explicit pinning
+(automatic trust-on-first-use, no human approval step). All integers little-endian. All
+multi-byte fields are fixed-size as below. Wake-word detection runs entirely on the device and
+adds no wire packet; when it triggers, the device opens a normal AUDIO talk session.
 
 ## Identities (P-256 ECDSA, SHA-256)
 
 - **Uncompressed public key `pub`**: 65 bytes `0x04 || X(32) || Y(32)`.
-- **Signature field `sig`**: 72 bytes: `sig[0]` = DER length `L` (1..72), `sig[1..L]` = ASN.1 DER
-  ECDSA signature, remaining bytes zero. Signing is ECDSA-selected with SHA-256 over the transcript
-  bytes (i.e. `mbedtls_ecdsa_write_signature(MBEDTLS_MD_SHA256, sha256(transcript))` and Swift
-  `P256.Signing.PrivateKey.signature(for: transcript)`).
+- **Signature field `sig`**: 72 bytes: `sig[0]` = DER length `L` (1..71), `sig[1..L]` = ASN.1 DER
+  ECDSA signature, remaining bytes zero. `L` is capped at 71 so a low-S normalized P-256 DER
+  signature fits after the length byte. Signing is ECDSA P-256 with SHA-256 over the transcript
+  bytes (i.e. `mbedtls_ecdsa_write_signature(MBEDTLS_MD_SHA256, transcript)` and Swift
+  `P256.Signing.PrivateKey.signature(for: transcript)`, normalized to low-S).
 - **Fingerprint**: `hex(SHA256(pub)[0..8])`, 16 lowercase hex characters (first 8 bytes).
 - **Device identity**: generated on first boot, private scalar 32 bytes stored in NVS namespace
   `"espmic"` key `"dev_priv"` (never leaves the device). Public key derived on boot.
@@ -44,16 +47,12 @@ Device processing:
    burst.
 2. If paired (`mac_paired == 1`): require `mac_pub == pinned mac_pub` (constant-time). Other key →
    drop and log `subscribe rejected: unpaired computer <fp>` once per burst. No prompt, no ACK.
-3. If unpaired: enter pairing pending state, remember this request's `client_nonce`, `mac_pub`,
-   `seq` and sender address. Show a visible prompt on the device screen containing `mac_pub`
-   fingerprint. Wait up to 30 s for a physical **KEY button press** (edge after the prompt appears).
-   - Approved: persist `mac_pub` + `mac_paired=1`, log `paired with computer <fp>`, continue to ACK.
-   - Timeout: clear pending, log `pairing request timed out`; a later valid HELLO retries.
-   - While pending, repeated identical HELLOs refresh the pending request (keep original prompt
-     deadline rolling) without clearing it; a different `mac_pub` replaces the pending request only
-     if no press happened yet? (Implementations: first pending request stays until timeout or
-     approval; ignore other keys while pending.)
-4. Paired (or just approved) and verified: derive session key with this `client_nonce` + device
+3. If unpaired: **no human approval step**. A valid HMAC+signature HELLO auto-pairs the device
+   (trust-on-first-use inside the authenticated handshake): persist `mac_pub` + `mac_paired=1`,
+   log `paired with computer <fp>`, and continue to ACK immediately. An attacker without the PSK
+   cannot pass step 1, so pairing only succeeds with a party that knows the PSK and holds the
+   matching ECDSA private key. Replay guard applies before pairing as well.
+4. Paired (or just auto-paired) and verified: derive session key with this `client_nonce` + device
    nonce, remember sender as the peer, bump session generation, send ACK. Replay guard: for the same
    `(client_nonce, mac_pub)`, `seq` must be strictly newer than the last accepted seq.
 
@@ -80,31 +79,56 @@ Receiver processing:
    - If `device_pub` file exists: require exact match (constant-time); otherwise drop, increment
      `rejectedPackets`, log `rejected: unknown device <fp> (pinned <fp>)` once per burst. Never
      replace an established session with another device.
-   - If absent: write `dev_pub` to `device_pub` (0600) and log `paired with device <fp>`.
+   - If absent: write `dev_pub` to `device_pub` (0600) and log `paired with device <fp>`
+     (automatic first-use pinning; no confirmation prompt).
 5. Duplicate ACK guard for the same `device_nonce`: require strictly newer ACK `seq`; otherwise
-   ignore. A new `device_nonce` means a device reboot/new session: install new session key, reset
-   `lastAudioSeq`, end any active talk, reset jitter (same behavior as v2). Keep the pinned device
-   key check on every session.
-6. Log `device connected`/`session authenticated` and battery state as in v2.
+   ignore. A new `device_nonce` means a device reboot/new session: install the new session key,
+   reset `lastAudioSeq` and `lastEnterSeq`, end any active talk, and reset the jitter buffer. Keep
+   the pinned device key check on every session.
+6. Log `session authenticated` on a new session, `device connected` after a gap, and battery
+   state.
 
-### 3. AUDIO (device → Mac), 988 bytes — unchanged from v2
+### 3. AUDIO (device → Mac), 988 bytes
 
 Header 12 || AES-256-GCM ciphertext 960 (10 ms 48 kHz mono s16le) || tag 16; key = v3 session key;
 IV = `gcm_iv('A','U', seq)`; AAD = header. The device only sends audio to the address of the
 authenticated peer; the receiver only decrypts with a session key installed by a pinned-device ACK
 as above.
 
+### 4. ENTER (device → Mac), 28 bytes
+
+| offset | size | field |
+|---|---|---|
+| 0 | 12 | header: `"EMIC"`, version=3, type=4 (ENTER), flags=0, battery, seq = enter seq (u32 LE) |
+| 12 | 16 | GCM tag (AES-256-GCM, empty plaintext; key = session key; IV = `gcm_iv('A','E', seq)`; AAD = header) |
+
+Sent by the device when the right PLUS button is tapped while a peer and authenticated session are
+active (logs `enter sent`); it does not require an active talk stream. With no peer/session the
+device sends nothing (`enter ignored: no session`). The receiver requires exact length 28, a valid
+session key, a valid GCM tag, and a strictly newer enter seq (reset on a new `device_nonce`), then
+injects a Return key tap (keycode 36, no modifiers) into the focused app and logs `enter`; if a
+dictation session is still active, it logs `enter queued (dictation active)` and posts the Return
+once Fn is released plus `ESPMIC_ENTER_DELAY` (default 0.4 s). If Accessibility/PostEvent access
+is missing it logs `enter key: Accessibility permission missing` and injects nothing. Best-effort
+UDP: a lost packet is not retried.
+
 ## Pairing reset
 
 If the computer key changes (new machine/key file) the device rejects it. Re-pair by erasing the
-device's NVS partition (e.g. `esptool.py --chip esp32s3 --port <port> erase_region 0x9000 0x6000`)
-and reflashing/rebooting; delete `device_pub` on the Mac to pair anew. Document in README.
+device's NVS partition (e.g. `esptool.py --chip esp32s3 --port <port> erase_region 0x9000 0x6000`
+or `./scripts/flash-firmware.sh --erase` and reflash) and rebooting; delete `device_pub` (and
+`mac_key` if desired) under `~/.config/espmic` to pair anew. The README Troubleshooting and
+Security model sections document the same re-pairing flow.
 
 ## Tests required (host, temporary secrets dir)
 
 - Paired device ACK with correct key → session authenticated, audio accepted, `device_pub` pinned.
 - ACK signed by a different device key while a pinned key exists → rejected, no session change.
 - ACK with bad GCM tag / wrong client_nonce / wrong length → rejected.
-- SUBSCRIBE with bad PSK HMAC or bad signature → device-side reject (firmware/host test).
+- SUBSCRIBE with bad PSK HMAC or bad signature → device-side reject (firmware test / live UDP).
+- Unknown computer SUBSCRIBE after pairing → device rejects (no ACK, no session change).
+- Unpaired device + valid SUBSCRIBE → auto-pairs (NVS persists), ACK delivered.
 - Fire-and-replay of old ACK seq → ignored.
 - Receiver logs fingerprints for pairing diagnostics.
+- ENTER packet: valid tag + new seq → `enter`, Return tap; bad tag/wrong length/replay → rejected;
+  no session → rejected with no key event.

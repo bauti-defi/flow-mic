@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" INCLUDE_DIRS ".")
+idf_component_register(SRCS "main.c" "identity.c" "wakeword.c" INCLUDE_DIRS ".")
 # main depends on every component implicitly; just add mbedtls (built into ESP-IDF).
 target_link_libraries(${COMPONENT_LIB} PRIVATE mbedtls)
 

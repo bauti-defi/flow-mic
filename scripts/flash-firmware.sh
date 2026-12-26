@@ -14,7 +14,7 @@ erase=0
 port=""
 
 usage() {
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 for arg in "$@"; do
@@ -70,6 +70,7 @@ idf.py -p "$port" flash
 echo
 echo "flashed $port"
 if [ "$erase" = 1 ]; then
-    echo "flash was erased: device pairing/wake settings were reset (pair again by pressing KEY when prompted)"
+    echo "flash was erased: NVS was wiped (device/receiver auto-pair on the next valid handshake; no button press)."
+    echo "To force re-pairing, also delete ~/.config/espmic/device_pub (update mac_key if the receiver's MAC changed)."
 fi
 echo "logs: cd firmware && idf.py -p $port monitor   (Ctrl-] exits)"

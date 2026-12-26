@@ -3,22 +3,26 @@
 Turns a **Waveshare ESP32-S3-Touch-LCD-1.54** into a wireless push-to-talk microphone for a Mac.
 It also works as a remote button for [Wispr Flow](https://wisprflow.ai).
 
-- Hold the button on the device: it streams its microphones over Wi-Fi, and the Mac sees the audio
-  as a normal input device called **Waveshare Mic**.
-- With Wispr Flow running, holding the button also holds Wispr's push-to-talk key (Fn). Release
-  to paste the text. Double-click for Wispr's hands-free mode, then click once to stop.
+- Hold the left **BOOT** button on the device: it streams its microphones over Wi-Fi, and the Mac
+  sees the audio as a normal input device called **Waveshare Mic**.
+- With Wispr Flow running, holding BOOT also holds Wispr's push-to-talk key (Fn). Release to paste
+  the text. Double-click for Wispr's hands-free mode, then click once to stop.
+- Tap the right **PLUS** button to press Return (Enter/submit) on the Mac; say **"hey rick"**
+  (when enabled) for hands-free wake dictation.
 - It runs on the device's battery and needs no cable once flashed.
 
 ```mermaid
 flowchart LR
     subgraph Device["Waveshare ESP32-S3 (firmware/)"]
-        B[Button] --> A[ES7210 mics]
+        B["Buttons: left BOOT talk, right PLUS Enter"] --> A[ES7210 mics]
         A -->|48 kHz mono, 10 ms UDP packets| W[Wi-Fi]
+        B -.->|ENTER packet| W
     end
     subgraph Mac
         R["espmic receiver (mac/receiver)"] -->|audio| F["Waveshare Mic Feed (hidden output)"]
         F -->|loopback| M["Waveshare Mic (input device)"]
         R -->|Fn key events| X[Wispr Flow]
+        R -->|Return key| Y[focused app]
         M --> X
     end
     W <-->|"UDP 47800, Mac subscribes via espmic.local (mDNS)"| R
@@ -34,12 +38,19 @@ incoming connections".
 | Waveshare ESP32-S3-Touch-LCD-1.54 | Other boards need different pins (see `firmware/main/main.c`) |
 | A Mac (Apple Silicon or Intel) | Tested on macOS 26+; needs Command Line Tools (`xcode-select --install`), Xcode not needed |
 | 2.4 GHz Wi-Fi | The ESP32-S3 has no 5 GHz radio. The Mac and the device must be on the same LAN, with no client isolation |
-| ESP-IDF v5.5.7 | Espressif's official SDK, installed below |
+| ESP-IDF v5.5.7 | Espressif's official SDK (firmware requires ≥5.5, <5.6); installed below |
 | Wispr Flow (optional) | Any app can use the "Waveshare Mic" input. Wispr just also gets the button |
 
 ## Install
 
-Fresh device (or one you wiped)? From a clean machine, the whole path is:
+Fresh device (or one you wiped)? From a clean machine, the whole path is below. Prerequisites:
+
+- macOS Command Line Tools (`xcode-select --install`) — provides `git`, `clang`/`swiftc`, `codesign`
+  and `plutil` (Xcode itself is not needed).
+- ESP-IDF v5.5.x (≥5.5, <5.6), installed at `~/esp/esp-idf` or pointed to by `IDF_PATH` (step 1).
+  `scripts/flash-firmware.sh` sources `$IDF_PATH/export.sh` or `~/esp/esp-idf/export.sh` when
+  `idf.py` is not already on `PATH`; otherwise it uses the already-exported environment.
+- A USB-C cable for flashing, the device itself, and 2.4 GHz Wi-Fi credentials.
 
 ```sh
 git clone https://github.com/bauti-defi/esp-mic.git
@@ -141,7 +152,8 @@ On first run, macOS asks for two permissions:
 
 - **Local Network**: allow it, otherwise the receiver can't reach the device.
 - **Accessibility** (System Settings → Privacy & Security → Accessibility): turn on `espmic`. It
-  is only needed to press Fn for Wispr Flow. If `espmic` isn't listed, click **+**, press
+  is only needed to synthesize key events (Fn for Wispr Flow and Return for the PLUS/Enter
+  button). If `espmic` isn't listed, click **+**, press
   Cmd-Shift-G and enter `~/Library/Application Support/espmic/espmic`. After granting, restart it
   with `launchctl kickstart -k gui/$(id -u)/com.espmic.receiver`.
 
@@ -154,16 +166,20 @@ Rebuilding the receiver changes its code signature, so macOS may ask for Accessi
 - Keep the push-to-talk shortcut at its default (**Fn**).
 
 To use the device as a plain microphone without Wispr, run the receiver with
-`ESPMIC_PTT_KEY=none`; Fn is then never pressed.
+`ESPMIC_PTT_KEY=none`; Fn is then never pressed (the right PLUS button still sends Return).
 
 ## Using it
 
 | Action | Effect |
 |---|---|
-| Hold **KEY** (or BOOT) | Stream while held. Wispr dictates and pastes on release |
-| Double-click KEY | Hands-free: streams until the next click (10 min safety cap) |
-| Hold **PWR** 3 s | Power off (on battery) |
-| Press PWR | Power on |
+| Buttons (screen facing you) | Left = **BOOT** (talk), middle = **PWR** (power/wake toggle), right = **PLUS** (Enter/submit) |
+| Hold **left BOOT** | Stream while held. Wispr dictates and pastes on release |
+| Double-click **left BOOT** | Hands-free: streams until the next click (10 min safety cap) |
+| Tap **right PLUS** | Tap Enter on the Mac (submit / newline in the focused app). Authenticated; requires the receiver's Accessibility permission. If a talk/dictation session is still active (or just ended), the Return is deferred until Fn is released plus `ESPMIC_ENTER_DELAY` (default 0.4 s) so Wispr Flow finishes pasting first |
+| Say **"hey rick"** (when `HEY RICK ON`) | Hands-free dictation that stops itself after ~1.5 s of silence (25 s max) |
+| Tap screen or short-press **middle PWR** (while idle) | Toggle wake word `HEY RICK ON` / `HEY RICK OFF` (persisted in NVS) |
+| Hold **middle PWR** 3 s | Power off (on battery) |
+| Press **middle PWR** | Power on |
 
 The screen is a green phosphor CRT scope: live waveform with fading trails, grid and centreline,
 segmented VU meter, frequency / amplitude / dB readouts and battery.
@@ -176,33 +192,70 @@ and a dim `STANDBY` footer, plus the link state:
 `SYSTEM NOMINAL` (ready), `AWAITING HOST` (receiver not running or unreachable), `NO CARRIER`
 (button held without a Mac), or `LINK DOWN`. With no audio it shows a faint idle sine and `--- HZ`.
 
+## Wake word: "hey rick"
+
+The firmware listens locally for the wake phrase **"hey rick"** using a small CNN running on the
+ESP32-S3 itself (~8.9k parameters / ~36 KB of weights in flash, ~93 KB working buffers in the
+8 MB PSRAM). No audio is streamed or recorded until the wake word triggers; then the mic opens in
+hands-free mode (so Wispr Flow starts, pastes on the auto-stop) and the device closes the mic
+itself after ~1.5 s of silence. Detection runs locally while idle; a trigger only opens the mic
+when an authenticated receiver session exists (the session is re-checked before streaming).
+
+- **Toggle on/off:** tap the screen or short-press middle PWR while idle. The footer badge shows
+  `HEY RICK ON` (inverse) or `HEY RICK OFF`; the choice persists in NVS. Default is ON
+  (`ESPMIC_WAKE_WORD_DEFAULT` in `menuconfig`); erasing NVS resets it.
+- **How it behaves:** while idle the device scores every 50 ms (one CNN inference takes ~32 ms on
+  this board; the I2S DMA holds 80 ms so capture survives the stall). A score at or above
+  `WW_THRESHOLD` (0.97; `WW_TRIGGER_COUNT` = 1 in `firmware/main/wakeword_model.h`) starts a
+  hands-free session that ends on ~1.5 s silence, 4 s with no speech, peer loss, button press,
+  or 25 s max, followed by a 1 s cooldown. Button push-to-talk still works normally at any time.
+  The screen toggle needs a real touch (two consecutive finger-down polls; first 1.2 s after boot
+  ignored); a short middle-PWR press toggles immediately.
+- **Limitations (experimental):** the shipped model is trained from synthetic macOS TTS voices
+  plus augmentation. The best held-out synthetic-TTS calibration was recall ~0.45 at 0 false
+  triggers/hour (threshold 0.99, 2 consecutive 100 ms windows); the shipped constants (0.97, one
+  50 ms sample) were tuned on-device and live hands-free triggers have been observed, but real
+  voice/accents, real-room false-trigger rate, and the touch/PWR toggle paths still need
+  end-to-end validation. Keep it off in noisy rooms. It detects the phrase "hey rick" only.
+- **Retrain:** `tools/wakeword/` contains the synthetic TTS data generator,
+  training/calibration script and a host parity test; running `train.py` regenerates
+  `firmware/main/wakeword_model.h` (needs macOS `say` and Python with `numpy`/`torch`). See
+  `tools/wakeword/README.md`.
+
 ## Using another board
 
 The firmware defaults to the Waveshare ESP32-S3-Touch-LCD-1.54 pinout. To port it:
 
-1. Run `idf.py menuconfig` → **ESP-Mic board configuration** and set the GPIOs (and the battery ADC
-   channel) for your board. Defaults:
+1. Run `idf.py menuconfig` → **ESP-Mic board configuration** (`CONFIG_ESPMIC_PIN_*` plus
+   `CONFIG_ESPMIC_BAT_ADC_CHANNEL`) and set the GPIOs (and the battery ADC channel) for your
+   board. Defaults:
 
    | Signal | GPIO | Signal | GPIO |
    |---|---|---|---|
    | Power latch | 2 | I2S MCLK | 8 |
    | Battery ADC (ADC1_CH0) | 1 | I2S BCLK | 9 |
    | Charging (active low) | 3 | I2S WS | 10 |
-   | PWR button | 5 | I2S DIN | 11 |
-   | KEY button | 4 | Speaker PA | 7 |
-   | BOOT button | 0 | LCD CS | 21 |
+   | PWR button (middle) | 5 | I2S DIN | 11 |
+   | PLUS/Enter button (right) | 4 | Speaker PA | 7 |
+   | BOOT talk button (left) | 0 | LCD CS | 21 |
    | I2C SDA | 42 | LCD MOSI | 39 |
    | I2C SCL | 41 | LCD CLK | 38 |
    | LCD DC | 45 | LCD RST | 40 |
-   | LCD BL | 46 | | |
+   | LCD BL | 46 | Touch RST | 47 |
+   | Touch INT | 48 (unused) | | |
 
 2. Hardware assumptions in `firmware/main/main.c`: an ES7210 I2S microphone ADC on I2C (the two mics
-   are mixed to mono), an ST7789 240×240 SPI LCD, two active-low buttons (KEY and BOOT both act as
-   push-to-talk), a charging-status input, and a Li-ion battery on a 1/3 divider on ADC1. If your
-   board has a different mic codec, display, or divider ratio, adapt `mic_init()`, `lcd_init()`,
-   and `battery_task()`.
+   are mixed to mono), an ST7789 240×240 SPI LCD, three active-low buttons (left BOOT = talk,
+   right PLUS = Enter/submit, middle PWR = power + wake toggle), a CST816S capacitive touch panel
+   on the shared I2C bus (tap toggles the wake word), a charging-status input, and a Li-ion
+   battery on a 1/3 divider on ADC1. If your board has a different mic codec, display, or divider
+   ratio, adapt `mic_init()`, `lcd_init()`, `touch_init()`, and `battery_task()`.
 3. The mDNS name defaults to `espmic.local`. If you run several devices on one LAN, change
-   **mDNS hostname** in `menuconfig` and start the Mac receiver with `ESPMIC_HOST=<host>.local`.
+   **mDNS hostname** in `menuconfig` and start the Mac receiver with `ESPMIC_HOST=<host>.local`
+   (or pass `ESPMIC_HOST=<ip>` to `mac/install-receiver.sh` when mDNS is blocked across subnets).
+   Wake-word buffers need PSRAM (`CONFIG_SPIRAM=y` in `sdkconfig.defaults`; the Waveshare board
+   has 8 MB octal PSRAM). Without PSRAM the wake word is unavailable but push-to-talk still works;
+   disable `CONFIG_SPIRAM` for boards without it.
 4. The Mac side (`mac/driver` uses a BlackHole-derived HAL plug-in and `mac/receiver` is Swift) is
    macOS-only; the firmware itself only needs ESP-IDF ≥ 5.5, < 5.6 and the components pinned in
    `firmware/main/idf_component.yml` (`esp_codec_dev`, `mdns`).
@@ -211,10 +264,11 @@ The firmware defaults to the Waveshare ESP32-S3-Touch-LCD-1.54 pinout. To port i
 
 - **Status says `AWAITING HOST`.** Check that the receiver is running (`tail -f ~/Library/Logs/espmic.log`)
   and that `ping espmic.local` works. Guest networks often isolate clients from each other.
-- **Wispr doesn't react to the button (audio still streams).** macOS ties Accessibility/PostEvent
-  permission to the exact binary hash of the receiver, so it breaks silently after a receiver
-  rebuild. In System Settings → Privacy & Security → Accessibility, remove `espmic` (select it,
-  press minus), then restart the receiver:
+- **Wispr doesn't react to BOOT, or PLUS doesn't press Enter (audio still streams).** macOS ties
+  Accessibility/PostEvent permission to the exact binary hash of the receiver, so it breaks
+  silently after a receiver rebuild (the log may say `Accessibility permission missing` or
+  `enter key: Accessibility permission missing`). In System Settings → Privacy & Security →
+  Accessibility, remove `espmic` (select it, press minus), then restart the receiver:
   ```sh
   launchctl kickstart -k gui/$(id -u)/com.espmic.receiver
   ```
@@ -227,24 +281,61 @@ The firmware defaults to the Waveshare ESP32-S3-Touch-LCD-1.54 pinout. To port i
   button hold for 8 s out of every 12 s (the Mac presses Fn on every simulated talk, so stop the
   receiver first if you don't want Wispr triggered). Rebuild with `-DESPMIC_SELFTEST=0` afterwards.
 - **Receiver after a device reboot drops audio silently.** Fixed: a new device nonce/session resets
-  the audio replay window. If you see `dropped N replayed/out-of-order audio packet(s)` in the log,
-  check for Wi-Fi packet reordering or a duplicate sender.
+  the audio and ENTER replay windows. If you see `dropped N replayed/out-of-order audio packet(s)` in
+  the log, check for Wi-Fi packet reordering or a duplicate sender.
+- **`subscribe rejected: unpaired computer` on the device, or `rejected: unknown device` in the receiver log.**
+  The Mac's `mac_key` or the device's NVS pairing no longer matches. Re-pair by erasing the device
+  NVS (`./scripts/flash-firmware.sh --erase`) and deleting `~/.config/espmic/device_pub` on the Mac
+  (erasing NVS also resets the wake-word setting to its default).
+- **PLUS button doesn't press Enter.** The receiver logs `enter key: Accessibility permission
+  missing` if PostEvent access was revoked (see above). On the device, `enter ignored: no session`
+  means the receiver is not connected/authenticated; a successful tap logs `enter sent` on the
+  device and `enter` in the receiver log.
+- **Wake word doesn't trigger.** Check the idle footer says `HEY RICK ON`; tap the screen or
+  short-press middle PWR to toggle (badge updates). The receiver must be connected (`SYSTEM NOMINAL`).
+  Speak "hey rick" clearly from ~0.5-1 m; the synthetic-trained model may miss some voices/accents.
+  See `tools/wakeword/README.md` to retrain.
 
 ## Security model
 
-The link is authenticated and encrypted with protocol v2 using the 32-byte PSK stored in
-`~/.config/espmic/psk` (compiled into the firmware from `wifi_secrets.h`):
+Full byte layout: `docs/protocol-v3.md`. Local-audit notes: `SECURITY.md`.
 
-- **SUBSCRIBE** (Mac → device): 60 bytes = header (12) ‖ client nonce (16) ‖ HMAC-SHA256 (32, key
-  PSK). The device rejects wrong-HMAC packets and ignores stale replays of the current client nonce.
-- **Session key**: HKDF-SHA256(ikm = PSK, salt = client nonce ‖ device nonce, info =
-  `"espmic v2 session"`). The device nonce is fresh per boot.
-- **ACK** (device → Mac): 44 bytes = header (12) ‖ device nonce (16) ‖ AES-256-GCM tag (16, empty
-  plaintext, AAD = header ‖ device nonce).
+The link uses protocol v3: a mutually authenticated handshake with pinned P-256 identities on top
+of the 32-byte PSK (`~/.config/espmic/psk`, compiled into firmware from `wifi_secrets.h`).
+
+- **Identities:** the device generates a P-256 key once and keeps it in NVS; the Mac generates one
+  in `~/.config/espmic/mac_key` (0600). On the first valid handshake the device pins the
+  computer's public key (NVS) and the Mac pins the device's public key
+  (`~/.config/espmic/device_pub`, 0600). This is automatic (no button press); it is safe because
+  the handshake still requires the PSK.
+- **SUBSCRIBE** (Mac → device): 197 bytes = header (12) ‖ client nonce (16) ‖ Mac pubkey (65) ‖
+  HMAC-SHA256(32, key PSK, `"ESPMSUB3"‖header‖nonce‖mac_pub`) ‖ ECDSA P-256 signature (72-byte
+  field, over `"ESPMHELLO3"‖header‖nonce‖mac_pub`). The device verifies HMAC, signature, pin (or
+  auto-pairs the first computer) and replay sequence.
+- **Session key:** HKDF-SHA256(ikm = PSK, salt = client nonce ‖ device nonce, info =
+  `"espmic v3 session"`). The device nonce is fresh per boot.
+- **ACK** (device → Mac): 197 bytes = header (12) ‖ client nonce (16) ‖ device nonce (16) ‖
+  device pubkey (65) ‖ ECDSA P-256 signature (72, over
+  `"ESPMACK3"‖header‖nonce‖dn‖dev_pub‖mac_pub`) ‖ AES-256-GCM tag (16, empty plaintext,
+  AAD = bytes 0..180). The Mac verifies the tag, the signature, and the pinned device key — a
+  different device, even one that knows the PSK, is rejected and cannot replace the session.
 - **AUDIO** (device → Mac): 988 bytes = header (12) ‖ AES-256-GCM ciphertext (960 = 10 ms 48 kHz
   mono) ‖ tag (16, AAD = header). IV = stream prefix (`AC` / `AU`) ‖ 2 zeros ‖ uint64 LE sequence.
-- The receiver accepts only exact packet sizes, verifies every tag, and enforces strictly newer
-  sequence numbers per stream (replays are dropped and counted in the log).
+  The device only sends audio to the authenticated, pinned computer.
+- **ENTER** (device → Mac): 28 bytes = header (12, type 4) ‖ AES-256-GCM tag (16, empty plaintext,
+  AAD = header). IV = `gcm_iv('A','E', seq)`. Sent when the right PLUS button is tapped during an
+  authenticated session (not necessarily while audio is streaming). Pressing PLUS while dictation
+  is active queues the Return until Fn is released + `ESPMIC_ENTER_DELAY`. The Mac verifies the
+  tag and a strictly newer sequence, then synthesizes a Return key tap (keycode 36, no
+  modifiers). Without a peer/session the device does not send it.
+- The receiver accepts only exact packet sizes, verifies every tag/signature (ACK signature;
+  ACK/audio/ENTER GCM tags), and enforces strictly newer sequence numbers per stream (replays are
+  dropped and logged).
+
+**Re-pairing:** if you replace the Mac's `mac_key` or want to pair a different computer/device,
+erase the device NVS (`./scripts/flash-firmware.sh --erase` and reflash, or
+`esptool.py --chip esp32s3 -p PORT erase_region 0x9000 0x6000`) and delete
+`~/.config/espmic/device_pub` (and optionally `mac_key`) on the Mac, then let them connect once.
 
 Bounds are enforced on the Mac, which never trusts the device:
 
@@ -255,14 +346,24 @@ Bounds are enforced on the Mac, which never trusts the device:
 | Talk starts per rolling minute | 20 | `ESPMIC_START_LIMIT` |
 | Audio-loss release (Fn released after silence) | 1.5 s | — |
 
-The receiver only ever injects the Fn key, never arbitrary keystrokes. Other environment knobs:
-`ESPMIC_HOST` (default `espmic.local`), `ESPMIC_SECRETS_DIR`, `ESPMIC_PSK`, `ESPMIC_PTT_KEY=none`
-(disable Fn).
+The receiver only injects Fn (dictation for Wispr Flow) and Return (authenticated ENTER packet
+from the right PLUS button), never arbitrary keystrokes. Other environment knobs: `ESPMIC_HOST`
+(default `espmic.local`), `ESPMIC_SECRETS_DIR`, `ESPMIC_PSK`, `ESPMIC_PTT_KEY=none` (disable Fn;
+Return stays enabled), `ESPMIC_ENTER_DELAY` (seconds to wait after Fn release before Return;
+default 0.4). `ESPMIC_HOST`, `ESPMIC_PTT_KEY` and `ESPMIC_ENTER_DELAY` are captured into the
+LaunchAgent plist by `mac/install-receiver.sh` when set in its environment, e.g.
+`ESPMIC_HOST=[redacted-ip] ./mac/install-receiver.sh` when the device is on a different subnet
+than the Mac (mDNS does not cross subnets). Reinstalling without `ESPMIC_HOST` resets the agent
+to `espmic.local`. On a routed subnet UDP loss can be high; for reliable audio put the device on
+the same Wi-Fi as the Mac.
 
 Residual limits: the PSK and Wi-Fi password are compiled into the firmware, so anyone with physical
-access to the device can read them from flash; treat `~/.config/espmic` as secret. The device is
-always the audio sender, so its freshness is per boot; the receiver still rejects replays and
-invalid tags.
+access to the device can read them from flash; treat `~/.config/espmic` as secret (it now also
+contains `mac_key` and `device_pub`). Pairing is trust-on-first-use gated by the PSK: anyone who
+knows the PSK before the device is paired could pair first; erase NVS to reset pairing. The device
+is always the audio sender, so its nonce freshness is per boot; the receiver still rejects replays
+and invalid tags. A paired, connected device can request Return key taps (ENTER packets) at any
+time; they are authenticated and replay-protected but not rate-limited.
 
 ## Uninstall
 
@@ -281,15 +382,19 @@ removes only the receiver agent.
 ## Layout
 
 ```
-firmware/         ESP-IDF project (main/main.c, wakeword.c, identity.c); dependencies pinned in dependencies.lock
+firmware/         ESP-IDF project; dependencies pinned in firmware/dependencies.lock
+  main/main.c                 buttons, wake session, protocol v3, UI, touch/PWR
+  main/identity.c, identity.h P-256 device/computer identity and pairing (NVS)
+  main/wakeword.c, wakeword.h streaming log-mel + CNN detector
+  main/wakeword_model.h       generated weights/constants (tools/wakeword/train.py)
 mac/driver/       builds and installs the Waveshare Mic virtual device (BlackHole, pinned)
-mac/receiver/     Swift receiver: UDP -> virtual device, button -> Fn
+mac/receiver/     Swift receiver: UDP -> virtual device, left BOOT -> Fn, right PLUS -> Return
 mac/install-receiver.sh
 scripts/setup-wifi.sh        writes ~/.config/espmic secrets (outside repo)
 scripts/flash-firmware.sh    one-command build + erase/flash
 scripts/uninstall.sh
-tools/wakeword/   TTS data generator, training script, host inference parity test
-docs/             protocol v3 spec
+tools/wakeword/   features.py, gen_data.py, train.py, infer_ref.py, test_host.c, README.md
+docs/             protocol-v3.md (wire protocol v3, including the ENTER packet)
 SECURITY.md       local/LAN exposure audit and notes
 REQUESTS.md       recent operator requests and status
 ```

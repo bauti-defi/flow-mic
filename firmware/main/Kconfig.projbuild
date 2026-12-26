@@ -25,14 +25,28 @@ menu "ESP-Mic board configuration"
         int "Charging status GPIO (active low)"
         default 3
     config ESPMIC_PIN_BTN_PWR
-        int "Power button GPIO (active low; hold 3 s to power off)"
+        int "Power button GPIO (active low; middle PWR button; hold 3 s to power off)"
         default 5
-    config ESPMIC_PIN_BTN_KEY
-        int "Push-to-talk button GPIO (active low)"
-        default 4
-    config ESPMIC_PIN_BTN_BOOT
-        int "Secondary push-to-talk / BOOT button GPIO (active low)"
+    config ESPMIC_PIN_BTN_TALK
+        int "Push-to-talk button GPIO (active low; left BOOT button)"
         default 0
+    config ESPMIC_PIN_BTN_ENTER
+        int "Submit/Enter button GPIO (active low; right PLUS button)"
+        default 4
+
+    config ESPMIC_PIN_TP_RST
+        int "Touch panel reset GPIO (CST816S; shares the I2C SDA/SCL bus)"
+        default 47
+    config ESPMIC_PIN_TP_INT
+        int "Touch panel interrupt GPIO (CST816S; polled, not required)"
+        default 48
+
+    config ESPMIC_WAKE_WORD_DEFAULT
+        bool "Wake word (\"hey rick\") enabled by default"
+        default y
+        help
+            Local on-device wake-word detection. Tap the screen or short-press PWR
+            while idle to toggle it; the setting persists in NVS.
 
     comment "I2C bus (ES7210 mic ADC; 7-bit addresses 0x40/0x41/0x81/0x82)"
 

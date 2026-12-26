@@ -41,8 +41,12 @@
 #include "mbedtls/gcm.h"
 #include "mbedtls/md.h"
 #include "mdns.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
+#include "identity.h"
+#include "wakeword.h"
+#include "wakeword_model.h"
 #include "wifi_secrets.h"  // WIFI_SSID / WIFI_PASS / ESPMIC_PSK, outside the repo
 
 static const char *TAG = "espmic";
@@ -53,9 +57,9 @@ static const char *TAG = "espmic";
 #define PIN_POWER_LATCH ((gpio_num_t)CONFIG_ESPMIC_PIN_POWER_LATCH)  // high keeps battery power on
 #define PIN_BAT_ADC     ((gpio_num_t)CONFIG_ESPMIC_PIN_BAT_ADC)      // battery voltage / 3
 #define PIN_CHARGING    ((gpio_num_t)CONFIG_ESPMIC_PIN_CHARGING)     // low while charging
-#define PIN_BTN_PWR     ((gpio_num_t)CONFIG_ESPMIC_PIN_BTN_PWR)
-#define PIN_BTN_KEY     ((gpio_num_t)CONFIG_ESPMIC_PIN_BTN_KEY)
-#define PIN_BTN_BOOT    ((gpio_num_t)CONFIG_ESPMIC_PIN_BTN_BOOT)
+#define PIN_BTN_PWR     ((gpio_num_t)CONFIG_ESPMIC_PIN_BTN_PWR)    // middle: power / wake toggle
+#define PIN_BTN_TALK    ((gpio_num_t)CONFIG_ESPMIC_PIN_BTN_TALK)   // left BOOT: push-to-talk
+#define PIN_BTN_ENTER   ((gpio_num_t)CONFIG_ESPMIC_PIN_BTN_ENTER)  // right PLUS: submit (Enter)
 #define PIN_I2C_SDA     ((gpio_num_t)CONFIG_ESPMIC_PIN_I2C_SDA)
 #define PIN_I2C_SCL     ((gpio_num_t)CONFIG_ESPMIC_PIN_I2C_SCL)
 #define PIN_I2S_MCLK    ((gpio_num_t)CONFIG_ESPMIC_PIN_I2S_MCLK)
@@ -69,7 +73,9 @@ static const char *TAG = "espmic";
 #define PIN_LCD_DC      ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_DC)
 #define PIN_LCD_RST     ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_RST)
 #define PIN_LCD_BL      ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_BL)
+#define PIN_TP_RST      ((gpio_num_t)CONFIG_ESPMIC_PIN_TP_RST)
 #define BAT_ADC_CHANNEL ((adc_channel_t)CONFIG_ESPMIC_BAT_ADC_CHANNEL)
+#define TOUCH_I2C_ADDR  0x15  // CST816S capacitive touch controller
 
 // ---- Audio / protocol ----
 #define SAMPLE_RATE      48000
@@ -84,24 +90,33 @@ static const char *TAG = "espmic";
 #define CLICK_GAP_US     (250 * 1000LL)       // second click must start within this after release
 #define HANDSFREE_MAX_US (10 * 60 * 1000000LL) // safety stop for a forgotten hands-free session
 #define PWR_HOLD_OFF_US  (3 * 1000 * 1000LL)
+// Wake-word session ("hey rick"): hands-free stream that stops itself when speech ends.
+#define WAKE_SPEECH_PEAK   700                 // |sample| considered speech activity
+#define WAKE_SILENCE_US    (1500 * 1000LL)     // silence after speech ends the session
+#define WAKE_NO_SPEECH_US  (4 * 1000 * 1000LL) // no speech at all after the wake word
+#define WAKE_SESSION_MAX_US (25 * 1000 * 1000LL)
 
-// Wire protocol v2 (shared secret = ESPMIC_PSK, 32 bytes):
-//   SUBSCRIBE (Mac -> device)  12-byte header || client_nonce(16) || HMAC-SHA256(32)
-//     HMAC key PSK, message "ESPMSUB" || header || client_nonce.
-//   ACK (device -> Mac)        12-byte header || device_nonce(16) || AES-GCM tag(16)
+// Wire protocol v3 (docs/protocol-v3.md; mutual pinned handshake on top of PSK):
+//   SUBSCRIBE (Mac -> device)  12-byte header || client_nonce(16) || mac_pub(65) ||
+//                              hmac_psk(32, "ESPMSUB3"||header||nonce||mac_pub) ||
+//                              sig_mac(72, ECDSA P-256 over "ESPMHELLO3"||header||nonce||mac_pub)
+//   ACK (device -> Mac)        12-byte header || client_nonce(16) || device_nonce(16) ||
+//                              dev_pub(65) || sig_dev(72 over "ESPMACK3"||header||nonce||dn||
+//                              dev_pub||mac_pub) || AES-GCM tag(16, AAD = bytes 0..180)
 //   AUDIO (device -> Mac)      12-byte header || AES-GCM ciphertext(960) || tag(16)
-//   session key = HKDF-SHA256(ikm=PSK, salt=client_nonce||device_nonce, info="espmic v2 session")
+//   session key = HKDF-SHA256(ikm=PSK, salt=client_nonce||device_nonce, info="espmic v3 session")
 //   GCM IV = ('A','C') or ('A','U') || 2 zero bytes || uint64 LE seq; header is the AAD.
-//   ACK plaintext is empty (device_nonce is in the AAD alongside the header).
-#define PROTO_VERSION    2
+#define PROTO_VERSION    3
 #define PSK_LEN          32
 #define CLIENT_NONCE_LEN 16
 #define DEVICE_NONCE_LEN 16
+#define MAC_PUB_LEN      65
+#define SIG_FIELD_LEN    72
 #define SUB_HMAC_LEN     32
 #define GCM_TAG_LEN      16
 #define AUDIO_PLAIN_LEN  (FRAME_SAMPLES * (int)sizeof(int16_t))
 
-enum { PKT_SUBSCRIBE = 1, PKT_ACK = 2, PKT_AUDIO = 3 };
+enum { PKT_SUBSCRIBE = 1, PKT_ACK = 2, PKT_AUDIO = 3, PKT_ENTER = 4 };
 enum { FLAG_START = 1 << 0, FLAG_END = 1 << 1, FLAG_CHARGING = 1 << 2, FLAG_HANDSFREE = 1 << 3 };
 
 typedef struct __attribute__((packed)) {
@@ -113,9 +128,11 @@ typedef struct __attribute__((packed)) {
     uint32_t seq;     // little endian, per packet type stream
 } pkt_hdr_t;
 
-#define SUBSCRIBE_PACKET_LEN (sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + SUB_HMAC_LEN)
-#define ACK_PACKET_LEN       (sizeof(pkt_hdr_t) + DEVICE_NONCE_LEN + GCM_TAG_LEN)
+#define SUBSCRIBE_PACKET_LEN (sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN + SUB_HMAC_LEN + SIG_FIELD_LEN)
+#define ACK_PACKET_LEN       (sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + DEVICE_NONCE_LEN + MAC_PUB_LEN + SIG_FIELD_LEN + GCM_TAG_LEN)
+#define ACK_AAD_LEN          (ACK_PACKET_LEN - GCM_TAG_LEN)
 #define AUDIO_PACKET_LEN     (sizeof(pkt_hdr_t) + AUDIO_PLAIN_LEN + GCM_TAG_LEN)
+#define ENTER_PACKET_LEN     (sizeof(pkt_hdr_t) + GCM_TAG_LEN)
 
 static uint8_t s_psk[PSK_LEN];
 static uint8_t s_device_nonce[DEVICE_NONCE_LEN];  // fresh per boot; makes session keys unique
@@ -154,6 +171,8 @@ static atomic_bool s_wifi_up;
 static atomic_bool s_talking;
 static atomic_bool s_ptt;
 static atomic_bool s_handsfree;
+static atomic_bool s_wake_on;
+static bool s_ww_ok;
 static atomic_int s_battery = 255;
 static atomic_bool s_charging;
 
@@ -245,7 +264,7 @@ static void lcd_init(void) {
 static void mic_init(i2c_master_bus_handle_t i2c) {
     i2s_chan_handle_t rx;
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 6;
+    chan_cfg.dma_desc_num = 16;  // 80 ms: absorb wake-word inference stalls
     chan_cfg.dma_frame_num = 240;
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, NULL, &rx));
 
@@ -279,6 +298,44 @@ static void mic_init(i2c_master_bus_handle_t i2c) {
     esp_codec_dev_sample_info_t fs = {.bits_per_sample = 16, .channel = 2, .sample_rate = SAMPLE_RATE};
     ESP_ERROR_CHECK(esp_codec_dev_open(s_mic, &fs));
     ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(s_mic, MIC_GAIN_DB));
+}
+
+// ---- Touch (CST816S on the shared I2C bus, polled; any tap toggles the wake word) ----
+static i2c_master_dev_handle_t s_touch;
+
+static bool touch_init(i2c_master_bus_handle_t bus) {
+    gpio_set_direction(PIN_TP_RST, GPIO_MODE_OUTPUT);
+    gpio_set_level(PIN_TP_RST, 0);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(PIN_TP_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(60));
+    const i2c_device_config_t cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = TOUCH_I2C_ADDR,
+        .scl_speed_hz = 400000,
+    };
+    if (i2c_master_bus_add_device(bus, &cfg, &s_touch) != ESP_OK) {
+        ESP_LOGW(TAG, "touch: i2c device add failed");
+        s_touch = NULL;
+        return false;
+    }
+    uint8_t reg = 0xA7, id = 0;
+    if (i2c_master_transmit_receive(s_touch, &reg, 1, &id, 1, 50) != ESP_OK) {
+        ESP_LOGW(TAG, "touch: CST816S not responding");
+        return false;
+    }
+    ESP_LOGI(TAG, "touch: CST816S chip id 0x%02x", id);
+    return true;
+}
+
+// true while a finger is down: CST816S register block 0x01..0x06 is
+// GestureID(0x01), FingerNum(0x02), XH(0x03), XL(0x04), YH(0x05), YL(0x06).
+static bool touch_pressed(void) {
+    if (!s_touch) return false;
+    uint8_t reg = 0x01;
+    uint8_t d[6];
+    if (i2c_master_transmit_receive(s_touch, &reg, 1, d, sizeof(d), 20) != ESP_OK) return false;
+    return d[1] > 0;
 }
 
 // A peer is live if it subscribed within PEER_TIMEOUT_US. An ongoing talk keeps
@@ -352,14 +409,16 @@ static bool ptt_pressed(void) {
     const int64_t s = esp_timer_get_time() / 1000000;
     if (s >= 10 && (s - 10) % 12 < 8) return true;
 #endif
-    return gpio_get_level(PIN_BTN_KEY) == 0 || gpio_get_level(PIN_BTN_BOOT) == 0;
+    return gpio_get_level(PIN_BTN_TALK) == 0;
 }
 
 static void gcm_iv(uint8_t iv[12], char stream0, char stream1, uint32_t seq);
 
 static void audio_task(void *arg) {
+    (void)arg;
     static int16_t in[FRAME_SAMPLES * 2];
     static int16_t pcm[FRAME_SAMPLES];
+    static int16_t pcm16[FRAME_SAMPLES / 3];
     static uint8_t pkt[AUDIO_PACKET_LEN];
     pkt_hdr_t *hdr = (pkt_hdr_t *)pkt;
     uint32_t seq = 0;
@@ -369,6 +428,16 @@ static void audio_task(void *arg) {
     uint8_t session_key[PSK_LEN];
     uint32_t key_gen = 0;  // 0 means "no session key loaded yet"; s_session_gen starts at 0
     bool session_valid = false;
+
+    // Wake-word session ("hey rick"): hands-free stream that stops itself on silence.
+    bool wake_active = false;
+    bool wake_speech = false;
+    bool ww_fed = false;
+    int wake_hits = 0;
+    int wake_tick = 0;
+    int64_t wake_start_us = 0, wake_last_speech_us = 0, wake_cooldown_until_us = 0;
+    bool enter_prev = false;
+    uint32_t enter_seq = 0;
 
     for (;;) {
         if (esp_codec_dev_read(s_mic, in, sizeof(in)) != ESP_CODEC_DEV_OK) {
@@ -383,23 +452,23 @@ static void audio_task(void *arg) {
             for (int i = 0; i < FRAME_SAMPLES; i++) s_ring[(w + i) & (SCOPE_SAMPLES * 2 - 1)] = pcm[i];
             atomic_store_explicit(&s_ring_w, w + FRAME_SAMPLES, memory_order_release);
         }
+        int frame_peak = 0;
+        for (int i = 0; i < FRAME_SAMPLES; i++) {
+            const int a = pcm[i] < 0 ? -pcm[i] : pcm[i];
+            if (a > frame_peak) frame_peak = a;
+        }
+        // 48 kHz -> 16 kHz for the wake-word front end (average of 3 samples).
+        for (int i = 0; i < FRAME_SAMPLES / 3; i++) {
+            pcm16[i] = (int16_t)(((int32_t)pcm[3 * i] + pcm[3 * i + 1] + pcm[3 * i + 2]) / 3);
+        }
 
+        const int64_t now = esp_timer_get_time();
         const bool pressed = ptt_pressed();
-        gesture_step(&gesture, pressed, esp_timer_get_time());
-        const bool handsfree = gesture.state >= G_LATCH_ARM;
-        const bool ptt = gesture.state != G_IDLE;
+        gesture_step(&gesture, pressed, now);
         struct sockaddr_in dst;
         const bool have_peer = peer_get(&dst, was_talking);
-        const bool talking = ptt && have_peer;
         if (!have_peer && !pressed) gesture.state = G_IDLE;  // nobody listening: don't latch
-        atomic_store(&s_ptt, ptt);
-        atomic_store(&s_handsfree, handsfree);
 
-        if (talking != was_talking) {
-            // Power save delays the radio; keep it awake only while streaming.
-            esp_wifi_set_ps(talking ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
-            ESP_LOGI(TAG, "talk %s", talking ? "start" : "end");
-        }
         const uint32_t gen = atomic_load_explicit(&s_session_gen, memory_order_acquire);
         if (gen != key_gen) {
             xSemaphoreTake(s_peer_lock, portMAX_DELAY);
@@ -415,6 +484,109 @@ static void audio_task(void *arg) {
                 mbedtls_gcm_setkey(&s_gcm_audio, MBEDTLS_CIPHER_ID_AES, session_key, PSK_LEN * 8);
                 xSemaphoreGive(s_gcm_lock);
             }
+        }
+
+        // A button gesture takes over from an auto-started wake session.
+        if (wake_active && gesture.state != G_IDLE) {
+            ESP_LOGI(TAG, "wake session end (button)");
+            wake_active = false;
+            wake_cooldown_until_us = now + 1 * 1000 * 1000LL;
+        }
+
+        // Wake-word detection while idle, enabled and past the 1 s cooldown.
+        const bool wake_on = atomic_load(&s_wake_on);
+        const bool wake_eligible = wake_on && gesture.state == G_IDLE && !wake_active && now >= wake_cooldown_until_us;
+        if (wake_eligible) {
+            ww_push_16k(pcm16, FRAME_SAMPLES / 3);
+            ww_fed = true;
+            if (++wake_tick >= 5) {  // score every 50 ms: inference takes ~32 ms on this board
+                wake_tick = 0;
+                if (ww_ready()) {
+                    const float sc = ww_score();
+                    if (sc >= WW_THRESHOLD) {
+                        if (++wake_hits >= WW_TRIGGER_COUNT) {
+                            wake_hits = 0;
+                            if (have_peer && session_valid) {
+                                wake_active = true;
+                                wake_speech = false;
+                                wake_start_us = now;
+                                wake_last_speech_us = now;
+                                ww_reset();
+                                ww_fed = false;
+                                ESP_LOGI(TAG, "wake word: hey rick (score %.2f)", sc);
+                            }
+                        }
+                    } else {
+                        wake_hits = 0;
+                    }
+                }
+            }
+        } else {
+            if (ww_fed) {
+                ww_reset();
+                ww_fed = false;
+            }
+            wake_tick = 0;
+            wake_hits = 0;
+        }
+
+        // Auto-stop the wake session: silence after speech, no speech at all, peer lost, max length.
+        if (wake_active) {
+            if (frame_peak >= WAKE_SPEECH_PEAK) {
+                wake_speech = true;
+                wake_last_speech_us = now;
+            }
+            const char *why = NULL;
+            if (!have_peer) why = "peer lost";
+            else if (!wake_speech && now - wake_start_us >= WAKE_NO_SPEECH_US) why = "no speech";
+            else if (wake_speech && now - wake_last_speech_us >= WAKE_SILENCE_US) why = "silence";
+            else if (now - wake_start_us >= WAKE_SESSION_MAX_US) why = "timeout";
+            if (why) {
+                ESP_LOGI(TAG, "wake session end (%s)", why);
+                wake_active = false;
+                wake_cooldown_until_us = now + 1 * 1000 * 1000LL;
+                ww_reset();
+                ww_fed = false;
+            }
+        }
+
+        // Right button (PLUS): ask the Mac to tap Enter (submit), authenticated like audio.
+        const bool enter_down = gpio_get_level(PIN_BTN_ENTER) == 0;
+        if (enter_down && !enter_prev) {
+            if (have_peer && session_valid) {
+                uint8_t epkt[ENTER_PACKET_LEN];
+                pkt_hdr_t *eh = (pkt_hdr_t *)epkt;
+                hdr_fill(eh, PKT_ENTER, 0, enter_seq);
+                uint8_t eiv[12];
+                gcm_iv(eiv, 'A', 'E', enter_seq);
+                uint8_t dummy = 0;
+                xSemaphoreTake(s_gcm_lock, portMAX_DELAY);
+                const int erc = mbedtls_gcm_crypt_and_tag(&s_gcm_audio, MBEDTLS_GCM_ENCRYPT, 0, eiv, sizeof(eiv),
+                                                          epkt, sizeof(pkt_hdr_t), &dummy, &dummy, GCM_TAG_LEN,
+                                                          epkt + sizeof(pkt_hdr_t));
+                xSemaphoreGive(s_gcm_lock);
+                if (erc == 0 && sendto(s_sock, epkt, sizeof(epkt), 0, (struct sockaddr *)&dst, sizeof(dst)) >= 0) {
+                    ESP_LOGI(TAG, "enter sent");
+                    enter_seq++;
+                } else {
+                    ESP_LOGW(TAG, "enter send failed");
+                }
+            } else {
+                ESP_LOGI(TAG, "enter ignored: no session");
+            }
+        }
+        enter_prev = enter_down;
+
+        const bool handsfree = gesture.state >= G_LATCH_ARM || wake_active;
+        const bool ptt = gesture.state != G_IDLE || wake_active;
+        const bool talking = ptt && have_peer;
+        atomic_store(&s_ptt, ptt);
+        atomic_store(&s_handsfree, handsfree);
+
+        if (talking != was_talking) {
+            // Power save delays the radio; keep it awake only while streaming.
+            esp_wifi_set_ps(talking ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
+            ESP_LOGI(TAG, "talk %s", talking ? "start" : "end");
         }
         if ((talking || was_talking) && have_peer && session_valid) {
             const uint8_t flags = (talking ? (was_talking ? 0 : FLAG_START) : FLAG_END) |
@@ -472,7 +644,7 @@ static void hmac_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
 // HKDF-SHA256 producing 32 bytes: extract (salt = client||device nonce, ikm = PSK),
 // then one expand block T(1) = HMAC(PRK, info || 0x01).
 static bool session_key_derive(const uint8_t client_nonce[CLIENT_NONCE_LEN], uint8_t out[PSK_LEN]) {
-    static const char info[] = "espmic v2 session";
+    static const char info[] = "espmic v3 session";
     uint8_t salt[CLIENT_NONCE_LEN + DEVICE_NONCE_LEN];
     memcpy(salt, client_nonce, CLIENT_NONCE_LEN);
     memcpy(salt + CLIENT_NONCE_LEN, s_device_nonce, DEVICE_NONCE_LEN);
@@ -554,35 +726,75 @@ static void net_task(void *arg) {
     uint8_t last_client[CLIENT_NONCE_LEN];
     bool have_client = false;
     uint32_t last_sub_seq = 0;
-    bool rejected_logged = false;
+    bool bad_auth_logged = false;
+    bool bad_sig_logged = false;
+    bool unknown_pc_logged = false;
 
     for (;;) {
-        uint8_t buf[128];
+        uint8_t buf[256];
         struct sockaddr_in from;
         socklen_t from_len = sizeof(from);
         const int n = recvfrom(s_sock, buf, sizeof(buf), 0, (struct sockaddr *)&from, &from_len);
         if (n != (int)SUBSCRIBE_PACKET_LEN) continue;
         const pkt_hdr_t *in = (const pkt_hdr_t *)buf;
-        if (memcmp(in->magic, "EMIC", 4) != 0 || in->version != PROTO_VERSION || in->type != PKT_SUBSCRIBE) continue;
+        if (memcmp(in->magic, "EMIC", 4) != 0 || in->version != PROTO_VERSION ||
+            in->type != PKT_SUBSCRIBE || in->flags != 0) {
+            continue;
+        }
 
         const uint8_t *client_nonce = buf + sizeof(pkt_hdr_t);
-        const uint8_t *tag = client_nonce + CLIENT_NONCE_LEN;
-        uint8_t mac_input[7 + sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN];
-        memcpy(mac_input, "ESPMSUB", 7);
-        memcpy(mac_input + 7, buf, sizeof(pkt_hdr_t));
-        memcpy(mac_input + 7 + sizeof(pkt_hdr_t), client_nonce, CLIENT_NONCE_LEN);
-        uint8_t mac[32];
+        const uint8_t *mac_pub = client_nonce + CLIENT_NONCE_LEN;
+        const uint8_t *hmac = mac_pub + MAC_PUB_LEN;
+        const uint8_t *sig_mac = hmac + SUB_HMAC_LEN;
+
+        // hmac_psk = HMAC-SHA256(PSK, "ESPMSUB3" || header || client_nonce || mac_pub)
+        uint8_t mac_input[8 + sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN];
+        memcpy(mac_input, "ESPMSUB3", 8);
+        memcpy(mac_input + 8, buf, sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN);
+        uint8_t mac[SUB_HMAC_LEN];
         hmac_sha256(mac_input, sizeof(mac_input), mac);
-        if (mbedtls_ct_memcmp(mac, tag, sizeof(mac)) != 0) {
-            if (!rejected_logged) {
+        if (mbedtls_ct_memcmp(mac, hmac, SUB_HMAC_LEN) != 0) {
+            if (!bad_auth_logged) {
                 ESP_LOGW(TAG, "subscribe rejected: bad auth");
-                rejected_logged = true;
+                bad_auth_logged = true;
             }
             continue;
         }
+        bad_auth_logged = false;
+
+        // sig_mac over "ESPMHELLO3" || header || client_nonce || mac_pub
+        uint8_t hello_t[10 + sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN];
+        memcpy(hello_t, "ESPMHELLO3", 10);
+        memcpy(hello_t + 10, buf, sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + MAC_PUB_LEN);
+        if (!identity_verify(mac_pub, hello_t, sizeof(hello_t), sig_mac)) {
+            if (!bad_sig_logged) {
+                ESP_LOGW(TAG, "subscribe rejected: bad signature");
+                bad_sig_logged = true;
+            }
+            continue;
+        }
+        bad_sig_logged = false;
+
         // Replay guard: same client nonce must use a strictly newer seq.
         if (have_client && memcmp(last_client, client_nonce, CLIENT_NONCE_LEN) == 0 && in->seq <= last_sub_seq) continue;
-        rejected_logged = false;
+
+        // Pinning: paired device only answers its pinned computer; unpaired auto-pairs
+        // on the first PSK-HMAC + ECDSA-authenticated HELLO (no human step).
+        if (identity_is_paired()) {
+            if (!identity_mac_matches(mac_pub)) {
+                if (!unknown_pc_logged) {
+                    char fp[IDENTITY_FP_LEN];
+                    identity_fingerprint(mac_pub, fp);
+                    ESP_LOGW(TAG, "subscribe rejected: unpaired computer %s", fp);
+                    unknown_pc_logged = true;
+                }
+                continue;
+            }
+        } else if (!identity_pair_mac(mac_pub)) {
+            ESP_LOGW(TAG, "pairing failed");
+            continue;
+        }
+        unknown_pc_logged = false;
 
         uint8_t key[PSK_LEN];
         if (!session_key_derive(client_nonce, key)) {
@@ -607,15 +819,39 @@ static void net_task(void *arg) {
         }
         last_sub_us = now;
 
-        // ACK: header || device_nonce || GCM tag over empty plaintext, AAD = header || device_nonce.
+        // ACK: header || client_nonce || device_nonce || dev_pub || sig_dev || GCM tag.
         uint8_t ack[ACK_PACKET_LEN];
         pkt_hdr_t *ah = (pkt_hdr_t *)ack;
         hdr_fill(ah, PKT_ACK, 0, ack_seq);
-        uint8_t *dn = ack + sizeof(pkt_hdr_t);
-        memcpy(dn, s_device_nonce, DEVICE_NONCE_LEN);
-        uint8_t aad[sizeof(pkt_hdr_t) + DEVICE_NONCE_LEN];
-        memcpy(aad, ack, sizeof(pkt_hdr_t));
-        memcpy(aad + sizeof(pkt_hdr_t), dn, DEVICE_NONCE_LEN);
+        uint8_t *ack_cn = ack + sizeof(pkt_hdr_t);
+        uint8_t *ack_dn = ack_cn + CLIENT_NONCE_LEN;
+        uint8_t *ack_devpub = ack_dn + DEVICE_NONCE_LEN;
+        uint8_t *ack_sig = ack_devpub + MAC_PUB_LEN;
+        uint8_t *ack_tag = ack_sig + SIG_FIELD_LEN;
+        memcpy(ack_cn, client_nonce, CLIENT_NONCE_LEN);
+        memcpy(ack_dn, s_device_nonce, DEVICE_NONCE_LEN);
+        const uint8_t *dev_pub = identity_device_pub();
+        if (!dev_pub) {
+            ESP_LOGE(TAG, "ack failed: device identity unavailable");
+            continue;
+        }
+        memcpy(ack_devpub, dev_pub, MAC_PUB_LEN);
+
+        // sig_dev over "ESPMACK3" || header || client_nonce || device_nonce || dev_pub || mac_pub
+        uint8_t ack_t[8 + sizeof(pkt_hdr_t) + CLIENT_NONCE_LEN + DEVICE_NONCE_LEN + MAC_PUB_LEN + MAC_PUB_LEN];
+        size_t off = 0;
+        memcpy(ack_t + off, "ESPMACK3", 8); off += 8;
+        memcpy(ack_t + off, ack, sizeof(pkt_hdr_t)); off += sizeof(pkt_hdr_t);
+        memcpy(ack_t + off, client_nonce, CLIENT_NONCE_LEN); off += CLIENT_NONCE_LEN;
+        memcpy(ack_t + off, s_device_nonce, DEVICE_NONCE_LEN); off += DEVICE_NONCE_LEN;
+        memcpy(ack_t + off, dev_pub, MAC_PUB_LEN); off += MAC_PUB_LEN;
+        memcpy(ack_t + off, mac_pub, MAC_PUB_LEN); off += MAC_PUB_LEN;
+        if (!identity_sign(ack_t, off, ack_sig)) {
+            ESP_LOGW(TAG, "ack sign failed");
+            continue;
+        }
+
+        // AES-GCM tag over empty plaintext, AAD = bytes 0..ACK_AAD_LEN-1.
         uint8_t iv[12];
         gcm_iv(iv, 'A', 'C', ack_seq);
         ack_seq++;
@@ -624,8 +860,8 @@ static void net_task(void *arg) {
         // Re-init before re-keying; see audio_task: HW GCM caches H per context until init.
         mbedtls_gcm_init(&s_gcm_ack);
         const int gcm_rc = mbedtls_gcm_setkey(&s_gcm_ack, MBEDTLS_CIPHER_ID_AES, key, PSK_LEN * 8) == 0
-                               ? mbedtls_gcm_crypt_and_tag(&s_gcm_ack, MBEDTLS_GCM_ENCRYPT, 0, iv, sizeof(iv), aad, sizeof(aad),
-                                                           &dummy, &dummy, GCM_TAG_LEN, dn + DEVICE_NONCE_LEN)
+                               ? mbedtls_gcm_crypt_and_tag(&s_gcm_ack, MBEDTLS_GCM_ENCRYPT, 0, iv, sizeof(iv), ack, ACK_AAD_LEN,
+                                                           &dummy, &dummy, GCM_TAG_LEN, ack_tag)
                                : -1;
         xSemaphoreGive(s_gcm_lock);
         if (gcm_rc == 0) {
@@ -988,6 +1224,40 @@ static void crt_present(uint32_t frame) {
     }
 }
 
+// ---- Wake-word on/off setting (NVS key "wake_on"; default from Kconfig) ----
+static bool wake_setting_load(void) {
+    const uint8_t def = CONFIG_ESPMIC_WAKE_WORD_DEFAULT ? 1 : 0;
+    uint8_t v = def;
+    nvs_handle_t h;
+    if (nvs_open("espmic", NVS_READONLY, &h) == ESP_OK) {
+        uint8_t stored = 0;
+        if (nvs_get_u8(h, "wake_on", &stored) == ESP_OK) v = stored;
+        nvs_close(h);
+    }
+    return v != 0;
+}
+
+static void wake_setting_save(bool on) {
+    nvs_handle_t h;
+    if (nvs_open("espmic", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "wake_on", on ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static void wake_toggle(const char *how) {
+    if (!s_ww_ok) {
+        ESP_LOGW(TAG, "wake word unavailable (init failed); ignoring %s toggle", how);
+        return;
+    }
+    const bool on = !atomic_load(&s_wake_on);
+    atomic_store(&s_wake_on, on);
+    wake_setting_save(on);
+    // audio_task resets the wake-word front end itself when detection is ineligible.
+    ESP_LOGI(TAG, "wake word: %s (%s)", on ? "enabled" : "disabled", how);
+}
+
 static void ui_task(void *arg) {
     (void)arg;
     s_lum = heap_caps_malloc(LCD_W * LCD_H, MALLOC_CAP_8BIT);
@@ -1009,7 +1279,11 @@ static void ui_task(void *arg) {
     }
 
     bool pwr_armed = false;  // ignore the press that powered the board on
-    int64_t pwr_down_since = 0;
+    bool pwr_prev = false;
+    bool touch_ready = false;
+    bool touch_latched = false;
+    uint8_t touch_down_count = 0;
+    int64_t pwr_started = 0, pwr_down_since = 0;
     float env = 300.0f, idle_phase = 0.0f;
     uint32_t frame = 0;
     int64_t fps_t0 = esp_timer_get_time();
@@ -1017,15 +1291,38 @@ static void ui_task(void *arg) {
 
     for (;;) {
         const bool pwr = gpio_get_level(PIN_BTN_PWR) == 0;
-        if (!pwr) {
+        const int64_t now_p = esp_timer_get_time();
+        if (pwr && !pwr_prev) pwr_started = now_p;
+        if (!pwr && pwr_prev) {
+            // Short press while idle toggles the wake word; a 3 s hold still powers off.
+            if (pwr_armed && now_p - pwr_started < 600 * 1000LL && !atomic_load(&s_talking)) wake_toggle("pwr");
             pwr_armed = true;
             pwr_down_since = 0;
-        } else if (pwr_armed) {
-            const int64_t now = esp_timer_get_time();
-            if (!pwr_down_since) pwr_down_since = now;
-            if (now - pwr_down_since > PWR_HOLD_OFF_US) {
+        }
+        if (pwr && pwr_armed) {
+            if (!pwr_down_since) pwr_down_since = now_p;
+            if (now_p - pwr_down_since > PWR_HOLD_OFF_US) {
                 power_off();
                 pwr_down_since = 0;
+            }
+        }
+        pwr_prev = pwr;
+
+        // Touch: any tap while idle toggles the wake word. Poll every frame, ignore the
+        // first ~1.2 s after boot, and require two consecutive finger-down polls so a
+        // single glitchy read cannot flip the setting.
+        if (!touch_ready && now_p > 1200 * 1000LL) touch_ready = true;
+        if (touch_ready) {
+            const bool tp = touch_pressed();
+            if (tp) {
+                if (touch_down_count < 2) touch_down_count++;
+            } else {
+                touch_down_count = 0;
+                touch_latched = false;
+            }
+            if (touch_down_count >= 2 && !touch_latched) {
+                touch_latched = true;
+                if (!atomic_load(&s_talking)) wake_toggle("touch");
             }
         }
 
@@ -1110,6 +1407,14 @@ static void ui_task(void *arg) {
                 for (int xx = 8; xx < 13; xx++) lum_max(xx, yy, ind);
             }
             ui_text(18, UI_FOOT_Y, "STANDBY", 130);
+            if (atomic_load(&s_wake_on)) {
+                for (int yy = UI_FOOT_Y - 1; yy <= UI_FOOT_Y + 7; yy++) {
+                    for (int xx = 78; xx < 154; xx++) lum_set(xx, yy, 200);
+                }
+                ui_text_set(82, UI_FOOT_Y, "HEY RICK ON", 0);
+            } else {
+                ui_text(82, UI_FOOT_Y, "HEY RICK OFF", 95);
+            }
             const int b = atomic_load(&s_battery);
             if (b == 255) snprintf(batt, sizeof batt, "BAT --%%");
             else snprintf(batt, sizeof batt, "BAT %d%%%s", b, atomic_load(&s_charging) ? " CHG" : "");
@@ -1137,7 +1442,7 @@ void app_main(void) {
     gpio_set_level(PIN_POWER_LATCH, 1);
 
     const gpio_config_t inputs = {
-        .pin_bit_mask = (1ULL << PIN_BTN_PWR) | (1ULL << PIN_BTN_KEY) | (1ULL << PIN_BTN_BOOT) | (1ULL << PIN_CHARGING),
+        .pin_bit_mask = (1ULL << PIN_BTN_PWR) | (1ULL << PIN_BTN_TALK) | (1ULL << PIN_BTN_ENTER) | (1ULL << PIN_CHARGING),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
     };
@@ -1161,6 +1466,10 @@ void app_main(void) {
         ESP_LOGE(TAG, "ESPMIC_PSK in wifi_secrets.h must be 64 hex characters");
         abort();
     }
+    if (!identity_init()) {
+        ESP_LOGE(TAG, "device identity init failed");
+        abort();
+    }
 
     lcd_init();
 
@@ -1175,12 +1484,23 @@ void app_main(void) {
     };
     ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_cfg, &i2c));
     mic_init(i2c);
+    touch_init(i2c);
 
     wifi_init();
     // Fresh per-boot nonce; filled after Wi-Fi init so the RNG has true entropy.
     esp_fill_random(s_device_nonce, sizeof(s_device_nonce));
 
-    xTaskCreate(net_task, "net", 6144, NULL, 5, NULL);
+    atomic_store(&s_wake_on, wake_setting_load());
+    if (!ww_init()) {
+        s_ww_ok = false;
+        atomic_store(&s_wake_on, false);
+        ESP_LOGE(TAG, "wake word init failed; detector disabled (PSRAM unavailable?)");
+    } else {
+        s_ww_ok = true;
+        ESP_LOGI(TAG, "wake word: %s (\"hey rick\", local CNN)", atomic_load(&s_wake_on) ? "enabled" : "disabled");
+    }
+
+    xTaskCreate(net_task, "net", 12288, NULL, 5, NULL);  // ECDSA handshake needs stack headroom
     xTaskCreatePinnedToCore(audio_task, "audio", 6144, NULL, 6, NULL, 1);
     xTaskCreate(ui_task, "ui", 8192, NULL, 3, NULL);
     xTaskCreate(battery_task, "battery", 3072, NULL, 2, NULL);

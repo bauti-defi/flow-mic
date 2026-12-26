@@ -8,6 +8,7 @@ import AudioToolbox
 import CoreAudio
 import CoreGraphics
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 import os
@@ -17,22 +18,30 @@ let deviceHost = ProcessInfo.processInfo.environment["ESPMIC_HOST"] ?? "espmic.l
 let devicePort: UInt16 = 47800
 let sampleRate = 48000.0
 
-enum PacketType: UInt8 { case subscribe = 1, ack = 2, audio = 3 }
+enum PacketType: UInt8 { case subscribe = 1, ack = 2, audio = 3, enter = 4 }
 let flagStart: UInt8 = 1 << 0
 let flagEnd: UInt8 = 1 << 1
 let flagCharging: UInt8 = 1 << 2
 let flagHandsFree: UInt8 = 1 << 3
 let headerSize = 12
 
-// Protocol v2 (must match firmware/main/main.c). Every accepted packet is authenticated;
-// anything with the wrong size, version, tag or sequence is dropped.
-let protoVersion: UInt8 = 2
+// Protocol v3 (must match firmware/main/main.c and docs/protocol-v3.md). Every accepted packet
+// is authenticated; anything with the wrong size, version, nonce, tag, signature, pin or
+// sequence is dropped.
+let protoVersion: UInt8 = 3
 let clientNonceSize = 16
 let deviceNonceSize = 16
-let ackPacketSize = 12 + deviceNonceSize + 16
+let macKeySize = 32
+let pubKeySize = 65
+let hmacSize = 32
+let sigFieldSize = 72
+let subscribePacketSize = 12 + clientNonceSize + pubKeySize + hmacSize + sigFieldSize  // 197
+let ackPacketSize = 12 + clientNonceSize + deviceNonceSize + pubKeySize + sigFieldSize + 16  // 197
+let ackAADSize = ackPacketSize - 16  // 181
 let audioPlainSize = 960
 let audioPacketSize = 12 + audioPlainSize + 16
-let sessionInfo = Data("espmic v2 session".utf8)
+let enterPacketSize = 12 + 16  // header || GCM tag over empty plaintext
+let sessionInfo = Data("espmic v3 session".utf8)
 
 let secretsDir = ProcessInfo.processInfo.environment["ESPMIC_SECRETS_DIR"] ?? (NSHomeDirectory() + "/.config/espmic")
 
@@ -52,6 +61,173 @@ func loadPSK() -> Data? {
         i = j
     }
     return out
+}
+
+func fingerprint(_ pub: Data) -> String {
+    SHA256.hash(data: pub).prefix(8).map { String(format: "%02x", $0) }.joined()
+}
+
+/// Constant-time equality for public keys.
+func constantTimeEqual(_ a: Data, _ b: Data) -> Bool {
+    guard a.count == b.count else { return false }
+    var diff: UInt8 = 0
+    for (x, y) in zip(a, b) { diff |= x ^ y }
+    return diff == 0
+}
+
+// P-256 group order n and n/2 (big-endian). ECDSA signatures are normalized to low-S before
+// encoding so the DER length plus the 1-byte length prefix always fits the 72-byte `sig` field.
+let p256Order = Data([
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+])
+let p256HalfOrder = Data([
+    0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
+])
+
+func subtractBigEndian(_ a: Data, _ b: Data) -> Data {
+    let aa = [UInt8](a), bb = [UInt8](b)
+    var out = [UInt8](repeating: 0, count: aa.count)
+    var borrow = 0
+    for i in stride(from: aa.count - 1, through: 0, by: -1) {
+        let diff = Int(aa[i]) - Int(bb[i]) - borrow
+        if diff < 0 {
+            out[i] = UInt8(diff + 256)
+            borrow = 1
+        } else {
+            out[i] = UInt8(diff)
+            borrow = 0
+        }
+    }
+    return Data(out)
+}
+
+/// DER encoding of a P-256 ECDSA signature, normalized to low-S (at most 71 bytes).
+func lowSDER(_ sig: P256.Signing.ECDSASignature) -> Data {
+    let raw = sig.rawRepresentation
+    guard raw.count == 64 else { return sig.derRepresentation }
+    let s = Data(raw.suffix(32))
+    guard !s.lexicographicallyPrecedes(p256HalfOrder) && s != p256HalfOrder else {
+        return sig.derRepresentation
+    }
+    var rawLow = Data(raw.prefix(32))
+    rawLow.append(subtractBigEndian(p256Order, s))
+    guard let normalized = try? P256.Signing.ECDSASignature(rawRepresentation: rawLow) else {
+        return sig.derRepresentation
+    }
+    return normalized.derRepresentation
+}
+
+/// Wire `sig` field: [DER length L][DER bytes][zero padding], 72 bytes total.
+func encodeSignatureField(_ sig: P256.Signing.ECDSASignature) -> Data? {
+    let der = lowSDER(sig)
+    guard !der.isEmpty, der.count <= sigFieldSize - 1 else { return nil }
+    var field = Data([UInt8(der.count)])
+    field.append(der)
+    field.append(Data(count: sigFieldSize - field.count))
+    return field
+}
+
+func decodeSignatureField(_ field: Data) -> P256.Signing.ECDSASignature? {
+    guard field.count == sigFieldSize else { return nil }
+    let bytes = [UInt8](field)
+    let len = Int(bytes[0])
+    guard len >= 1, len <= sigFieldSize - 1 else { return nil }
+    guard bytes[(1 + len)...].allSatisfy({ $0 == 0 }) else { return nil }
+    return try? P256.Signing.ECDSASignature(derRepresentation: Data(bytes[1..<(1 + len)]))
+}
+
+func ensureSecretsDir() -> Bool {
+    var isDir: ObjCBool = false
+    if FileManager.default.fileExists(atPath: secretsDir, isDirectory: &isDir) { return isDir.boolValue }
+    do {
+        try FileManager.default.createDirectory(atPath: secretsDir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return true
+    } catch {
+        return false
+    }
+}
+
+private func writeAll(fd: Int32, _ data: Data) -> Bool {
+    data.withUnsafeBytes { (buf: UnsafeRawBufferPointer) -> Bool in
+        guard let base = buf.baseAddress else { return true }
+        var offset = 0
+        while offset < buf.count {
+            let n = write(fd, base + offset, buf.count - offset)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            offset += n
+        }
+        return true
+    }
+}
+
+/// Creates `path` with mode 0600 and writes `data`; fails if the file already exists.
+func createSecretFile(_ path: String, _ data: Data) -> Bool {
+    let fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    return fchmod(fd, 0o600) == 0 && writeAll(fd: fd, data) && fsync(fd) == 0
+}
+
+/// Writes `path` with mode 0600 (atomic: temp file in the same directory + rename).
+func writeSecretFile(_ path: String, _ data: Data) -> Bool {
+    let tmp = path + ".tmp.\(getpid())"
+    unlink(tmp)
+    guard createSecretFile(tmp, data) else { return false }
+    if rename(tmp, path) != 0 {
+        unlink(tmp)
+        return false
+    }
+    return true
+}
+
+/// Loads `$ESPMIC_SECRETS_DIR/mac_key` (raw 32-byte P-256 scalar) or generates a new key
+/// (mode 0600). Returns nil after logging a fatal error if the file is malformed.
+func loadOrCreateMacKey() -> P256.Signing.PrivateKey? {
+    let path = secretsDir + "/mac_key"
+    if FileManager.default.fileExists(atPath: path) {
+        guard let raw = try? Data(contentsOf: URL(fileURLWithPath: path)), raw.count == macKeySize,
+              let key = try? P256.Signing.PrivateKey(rawRepresentation: raw) else {
+            log("fatal: malformed \(path); expected 32-byte P-256 private key (delete it to create a new identity)")
+            return nil
+        }
+        return key
+    }
+    guard ensureSecretsDir() else {
+        log("fatal: cannot create secrets directory \(secretsDir)")
+        return nil
+    }
+    let key = P256.Signing.PrivateKey()
+    if createSecretFile(path, key.rawRepresentation) {
+        log("generated computer identity key \(path) (mode 0600)")
+        return key
+    }
+    // Another process may have created the key concurrently: load it instead of overwriting.
+    if let raw = try? Data(contentsOf: URL(fileURLWithPath: path)), raw.count == macKeySize,
+       let existing = try? P256.Signing.PrivateKey(rawRepresentation: raw) {
+        return existing
+    }
+    log("fatal: cannot write computer identity key \(path)")
+    return nil
+}
+
+/// Loads the pinned device public key (`$ESPMIC_SECRETS_DIR/device_pub`, 65 bytes). Absent means
+/// not pinned yet (first pairing). Malformed pin is fatal so we never silently re-pair.
+func loadPinnedDevicePub() -> Data? {
+    let path = secretsDir + "/device_pub"
+    guard FileManager.default.fileExists(atPath: path) else { return nil }
+    guard let raw = try? Data(contentsOf: URL(fileURLWithPath: path)), raw.count == pubKeySize,
+          raw.first == 0x04, (try? P256.Signing.PublicKey(x963Representation: raw)) != nil else {
+        log("fatal: malformed \(path); expected 65-byte P-256 public key (delete it to pair again)")
+        exit(1)
+    }
+    return raw
 }
 
 /// Wrap-safe "seq is newer than last" check (rejects duplicates, replays and stale packets).
@@ -235,6 +411,7 @@ func startOutput(device: AudioDeviceID, jitter: JitterBuffer) -> AudioUnit {
 /// All methods run on the receiver queue.
 final class DictationKey {
     static let fnKeyCode: CGKeyCode = 63
+    static let returnKeyCode: CGKeyCode = 36
     static let tapGap: TimeInterval = 0.04
     let enabled = ProcessInfo.processInfo.environment["ESPMIC_PTT_KEY"]?.lowercased() != "none"
     private let queue: DispatchQueue
@@ -246,13 +423,31 @@ final class DictationKey {
 
     init(queue: DispatchQueue) {
         self.queue = queue
-        guard enabled else { return }
         if !CGPreflightPostEventAccess() {
             log("dictation key: Accessibility permission missing; requesting (System Settings > Privacy & Security > Accessibility)")
             _ = CGRequestPostEventAccess()
-        } else {
+        } else if enabled {
             post(down: false)  // release a key a previous crash may have left held
         }
+    }
+
+    /// Device right button: tap Return (submit) on the Mac, independent of the Fn hotkey.
+    func tapReturn() {
+        guard CGPreflightPostEventAccess() else {
+            log("enter key: Accessibility permission missing")
+            _ = CGRequestPostEventAccess()
+            return
+        }
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: Self.returnKeyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: Self.returnKeyCode, keyDown: false) else {
+            log("enter key: could not create event")
+            return
+        }
+        down.flags = []  // do not inherit a held Fn modifier
+        up.flags = []
+        down.post(tap: .cghidEventTap)
+        queue.asyncAfter(deadline: .now() + Self.tapGap) { up.post(tap: .cghidEventTap) }
     }
 
     /// Talk started: hold Fn.
@@ -319,10 +514,16 @@ final class Receiver: @unchecked Sendable {
     private let psk: Data
     private let pskHMACKey: SymmetricKey
     private let clientNonce: Data
+    private let macKey: P256.Signing.PrivateKey
+    private let macPub: Data
+    private let macFingerprint: String
+    private var pinnedDevicePub: Data?
+    private var unknownDeviceLogged = false
     private var lastAudio = Date.distantPast
     private var connection: NWConnection?
     private var connectionStarted = Date.distantPast
     private var lastHeard = Date.distantPast  // any authenticated packet from the device
+    private var lastEnterSeq: UInt32?
     private var subscribeSeq: UInt32 = 0
     private var sessionKey: SymmetricKey?
     private var deviceNonce: Data?
@@ -341,6 +542,10 @@ final class Receiver: @unchecked Sendable {
     let holdCap: TimeInterval = Double(ProcessInfo.processInfo.environment["ESPMIC_HOLD_CAP_S"] ?? "") ?? 120
     let handsFreeCap: TimeInterval = Double(ProcessInfo.processInfo.environment["ESPMIC_HANDSFREE_CAP_S"] ?? "") ?? 600
     let startLimit: Int = Int(ProcessInfo.processInfo.environment["ESPMIC_START_LIMIT"] ?? "") ?? 20
+    // Wispr Flow pastes shortly after the Fn key is released; defer Return when a
+    // talk session is still active so the submit doesn't land before the paste.
+    let enterDelay: TimeInterval = max(0, Double(ProcessInfo.processInfo.environment["ESPMIC_ENTER_DELAY"] ?? "") ?? 0.4)
+    private var returnQueued = false
     private var talkActive = false
     private var holdStarted = Date.distantPast
     private var handsFreeStarted = Date.distantPast
@@ -349,12 +554,17 @@ final class Receiver: @unchecked Sendable {
     private var talkRejected = false
     private var startTimes: [Date] = []
 
-    init(jitter: JitterBuffer, psk: Data, clientNonce: Data) {
+    init(jitter: JitterBuffer, psk: Data, clientNonce: Data,
+         macKey: P256.Signing.PrivateKey, macPub: Data, pinnedDevicePub: Data?) {
         self.jitter = jitter
         self.dictationKey = DictationKey(queue: queue)
         self.psk = psk
         self.pskHMACKey = SymmetricKey(data: psk)
         self.clientNonce = clientNonce
+        self.macKey = macKey
+        self.macPub = macPub
+        self.macFingerprint = fingerprint(macPub)
+        self.pinnedDevicePub = pinnedDevicePub
     }
 
     var dictationKeyEnabled: Bool { dictationKey.enabled }
@@ -397,6 +607,8 @@ final class Receiver: @unchecked Sendable {
         if rejectedPackets > 0 {
             log("rejected \(rejectedPackets) unauthenticated/invalid packet(s)")
             rejectedPackets = 0
+        } else {
+            unknownDeviceLogged = false
         }
         if replayDrops > 0 {
             log("dropped \(replayDrops) replayed/out-of-order audio packet(s)")
@@ -408,6 +620,32 @@ final class Receiver: @unchecked Sendable {
             connect()
         }
         sendSubscribe()
+    }
+
+    /// Posts Return once the dictation key is released, then waits `enterDelay` for the
+    /// dictation app to finish pasting. Polls dictationKey.isActive while a session is live.
+    private func queueEnterReturn() {
+        if returnQueued { return }
+        returnQueued = true
+        queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.tryQueuedReturn() }
+    }
+
+    private func tryQueuedReturn() {
+        guard returnQueued else { return }
+        if dictationKey.isActive {
+            queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.tryQueuedReturn() }
+            return
+        }
+        queue.asyncAfter(deadline: .now() + enterDelay) { [weak self] in
+            guard let self, self.returnQueued else { return }
+            if self.dictationKey.isActive {
+                self.tryQueuedReturn()
+                return
+            }
+            self.returnQueued = false
+            self.dictationKey.tapReturn()
+            log("enter")
+        }
     }
 
     private func allowStart(at now: Date) -> Bool {
@@ -450,16 +688,45 @@ final class Receiver: @unchecked Sendable {
         var header = Data("EMIC".utf8)
         header.append(contentsOf: [protoVersion, PacketType.subscribe.rawValue, 0, 0])
         withUnsafeBytes(of: seq.littleEndian) { header.append(contentsOf: $0) }
-        var macInput = Data("ESPMSUB".utf8)
-        macInput.append(header)
-        macInput.append(clientNonce)
-        let mac = Data(HMAC<SHA256>.authenticationCode(for: macInput, using: pskHMACKey))
+        // hmac_psk = HMAC-SHA256(PSK, "ESPMSUB3" || header || client_nonce || mac_pub)
+        var authInput = Data("ESPMSUB3".utf8)
+        authInput.append(header)
+        authInput.append(clientNonce)
+        authInput.append(macPub)
+        let mac = Data(HMAC<SHA256>.authenticationCode(for: authInput, using: pskHMACKey))
+        // sig_mac over "ESPMHELLO3" || header || client_nonce || mac_pub
+        var transcript = Data("ESPMHELLO3".utf8)
+        transcript.append(header)
+        transcript.append(clientNonce)
+        transcript.append(macPub)
+        let sig: P256.Signing.ECDSASignature
+        do {
+            sig = try macKey.signature(for: transcript)
+        } catch {
+            log("signing subscribe failed: \(error)")
+            return
+        }
+        guard let sigField = encodeSignatureField(sig) else {
+            log("signing subscribe failed: signature does not fit \(sigFieldSize)-byte field")
+            return
+        }
         var packet = header
         packet.append(clientNonce)
+        packet.append(macPub)
         packet.append(mac)
-        connection.send(content: packet, completion: .contentProcessed { error in
+        packet.append(sigField)
+        guard packet.count == subscribePacketSize else {
+            log("internal error: subscribe packet is \(packet.count) bytes, expected \(subscribePacketSize)")
+            return
+        }
+        connection.send(content: packet, completion: .contentProcessed { [weak self] error in
             if let error {
                 if case .posix(let code) = error, code == .ECANCELED { return }
+                if case .posix(let code) = error, code == .EADDRNOTAVAIL {
+                    log("send failed: address not available; rebuilding connection")
+                    self?.connect()
+                    return
+                }
                 log("send failed: \(error)")
             }
         })
@@ -489,15 +756,61 @@ final class Receiver: @unchecked Sendable {
                 rejectedPackets += 1
                 return
             }
-            let dn = Data(data[(base + 12)..<(base + 28)])
-            let tag = Data(data[(base + 28)..<(base + 44)])
-            let key = sessionKey(forDeviceNonce: dn)
-            guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "C"), seq)),
-                  let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
-                  (try? AES.GCM.open(box, using: key, authenticating: header + dn)) != nil else {
+            let echoedNonce = Data(data[(base + 12)..<(base + 28)])
+            guard constantTimeEqual(echoedNonce, clientNonce) else {
                 rejectedPackets += 1
                 return
             }
+            let dn = Data(data[(base + 28)..<(base + 44)])
+            let devPub = Data(data[(base + 44)..<(base + 109)])
+            let sigField = Data(data[(base + 109)..<(base + 181)])
+            let tag = Data(data[(base + 181)..<(base + 197)])
+            let key = sessionKey(forDeviceNonce: dn)
+            let aad = Data(data[base..<(base + ackAADSize)])
+            guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "C"), seq)),
+                  let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
+                  (try? AES.GCM.open(box, using: key, authenticating: aad)) != nil else {
+                rejectedPackets += 1
+                return
+            }
+            guard devPub.count == pubKeySize, devPub.first == 0x04,
+                  let devKey = try? P256.Signing.PublicKey(x963Representation: devPub),
+                  let sig = decodeSignatureField(sigField) else {
+                rejectedPackets += 1
+                return
+            }
+            var transcript = Data("ESPMACK3".utf8)
+            transcript.append(header)
+            transcript.append(echoedNonce)
+            transcript.append(dn)
+            transcript.append(devPub)
+            transcript.append(macPub)
+            guard devKey.isValidSignature(sig, for: transcript) else {
+                rejectedPackets += 1
+                return
+            }
+            // Pinning: the first valid ACK pins the device; once pinned, only that key is accepted.
+            if let pinned = pinnedDevicePub {
+                guard constantTimeEqual(devPub, pinned) else {
+                    rejectedPackets += 1
+                    if !unknownDeviceLogged {
+                        log("rejected: unknown device \(fingerprint(devPub)) (pinned \(fingerprint(pinned)))")
+                        unknownDeviceLogged = true
+                    }
+                    return
+                }
+            } else {
+                let devFp = fingerprint(devPub)
+                guard writeSecretFile(secretsDir + "/device_pub", devPub) else {
+                    log("error: could not pin device \(devFp) to \(secretsDir)/device_pub")
+                    rejectedPackets += 1
+                    return
+                }
+                pinnedDevicePub = devPub
+                log("paired with device \(devFp)")
+                log("computer identity \(macFingerprint) paired with device \(devFp)")
+            }
+            // Duplicate ACK guard for the same device_nonce: strictly newer seq required.
             if dn == deviceNonce, let last = lastAckSeq, !seqNewer(seq, than: last) { return }
             let firstSession = sessionKey == nil || deviceNonce != dn
             sessionKey = key
@@ -508,6 +821,7 @@ final class Receiver: @unchecked Sendable {
                 // New device boot/session: its audio sequence restarts at 0, and an old
                 // talk belongs to the previous session.
                 lastAudioSeq = nil
+                lastEnterSeq = nil
                 if talkActive || dictationKey.isActive {
                     dictationKey.endNow()
                     talkActive = false
@@ -602,6 +916,33 @@ final class Receiver: @unchecked Sendable {
                 log(String(format: "talk end: %.1fs, %d packets, %d lost, %d underruns, peak %.1f dBFS",
                            secs, talkPackets, talkLost, jitter.underruns, peakDB))
             }
+        case .enter:
+            guard data.count == enterPacketSize, let key = sessionKey else {
+                rejectedPackets += 1
+                return
+            }
+            let tag = Data(data[(base + 12)..<(base + 28)])
+            guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "E"), seq)),
+                  let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
+                  (try? AES.GCM.open(box, using: key, authenticating: header)) != nil else {
+                rejectedPackets += 1
+                return
+            }
+            if let last = lastEnterSeq {
+                guard seqNewer(seq, than: last) else {
+                    replayDrops += 1
+                    return
+                }
+            }
+            lastEnterSeq = seq
+            noteHeard()
+            if dictationKey.isActive {
+                log("enter queued (dictation active)")
+                queueEnterReturn()
+            } else {
+                dictationKey.tapReturn()
+                log("enter")
+            }
         case .subscribe:
             break
         }
@@ -618,10 +959,26 @@ guard let psk = loadPSK() else {
     log("fatal: no pre-shared key; run scripts/setup-wifi.sh (expected \(secretsDir)/psk)")
     exit(1)
 }
+guard let macKey = loadOrCreateMacKey() else {
+    exit(1)
+}
+let macPub = macKey.publicKey.x963Representation
+guard macPub.count == pubKeySize, macPub.first == 0x04 else {
+    log("fatal: computer identity public key is not a 65-byte uncompressed P-256 point")
+    exit(1)
+}
+let macFingerprint = fingerprint(macPub)
+let pinnedDevicePub = loadPinnedDevicePub()
+if let pinned = pinnedDevicePub {
+    log("computer identity \(macFingerprint); pinned device \(fingerprint(pinned))")
+} else {
+    log("computer identity \(macFingerprint); no device pinned yet (first valid ACK pins the device)")
+}
 let clientNonce = Data((0..<clientNonceSize).map { _ in UInt8.random(in: 0...255) })
 let jitter = JitterBuffer()
 let outputUnit = startOutput(device: feed, jitter: jitter)
-let receiver = Receiver(jitter: jitter, psk: psk, clientNonce: clientNonce)
+let receiver = Receiver(jitter: jitter, psk: psk, clientNonce: clientNonce,
+                        macKey: macKey, macPub: macPub, pinnedDevicePub: pinnedDevicePub)
 receiver.start()
 
 // Release a held dictation key before exiting on SIGINT/SIGTERM.
@@ -633,5 +990,5 @@ for sig in [SIGINT, SIGTERM] {
     source.resume()
     signalSources.append(source)
 }
-log("espmic receiver running; subscribing to \(deviceHost):\(devicePort) (protocol v2, authenticated); dictation key \(receiver.dictationKeyEnabled ? "Fn" : "off")")
+log("espmic receiver running; subscribing to \(deviceHost):\(devicePort) (protocol v3, mutually authenticated); dictation key \(receiver.dictationKeyEnabled ? "Fn" : "off")")
 dispatchMain()
