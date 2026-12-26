@@ -254,7 +254,7 @@ To use the device as a plain microphone without Wispr, run the receiver with
 |---|---|
 | Buttons (screen facing you) | Left = **BOOT** (talk), middle = **PWR** (power/wake toggle), right = **PLUS** (Enter/submit) |
 | Hold **left BOOT** | Stream while held. Wispr dictates and pastes on release |
-| Double-click **left BOOT** | Hands-free: streams until the next click (10 min safety cap) |
+| Double-click **left BOOT** | Hands-free: streams for up to 10 min safety cap. While hands-free, a single BOOT tap **cancels** (Escape + stop stream); a double BOOT tap **submits** (stop stream so Wispr pastes) |
 | Tap **right PLUS** while recording | Cancel the recording: stops the stream (PTT, hands-free, or wake session) and the receiver taps **Escape** to cancel Wispr Flow's active recording, then releases Fn. Authenticated; requires Accessibility permission |
 | Tap **right PLUS** while idle | Tap Enter on the Mac (submit / newline in the focused app). Authenticated; requires Accessibility permission. If a dictation session is still active (or just ended), the Return is deferred until Fn is released plus `FLOWMIC_ENTER_DELAY` (default 0.4 s) so Wispr Flow finishes pasting first |
 | Say **"hey rick"** (when `HEY RICK ON`) | Hands-free dictation that stops itself after ~1.5 s of silence (25 s max) |
@@ -297,10 +297,11 @@ It uses the ES8311 mic codec and the same wake-word detector (8MB PSRAM).
 
 | Action | Effect |
 |---|---|
-| Hold **BOOT** ≥250 ms | Push-to-talk: stream while held; release ends. A move that starts as a tap and stays down becomes PTT once it passes 250 ms |
+| Hold **BOOT** ≥250 ms | Push-to-talk: stream while held; release ends and pastes. A move that starts as a tap and stays down becomes PTT once it passes 250 ms |
 | Tap **BOOT** <250 ms while idle | Press Return (Enter/submit) on the Mac (~250 ms delay so a double-click can be recognized) |
-| Double-click **BOOT** <250 ms each, within 250 ms gap | Hands-free: streams until the next BOOT tap, or the 10 min cap; the pending Enter is cancelled |
-| Tap **BOOT** <250 ms during a wake session | Submit: ends the wake stream without Escape; the receiver drains audio, releases Fn, and Wispr pastes normally |
+| Double-click **BOOT** <250 ms each, within 250 ms gap | Hands-free: streams for up to the 10 min cap; the pending Enter is cancelled |
+| Tap **BOOT** <250 ms while hands-free/wake recording | **Cancel** the recording: stops the stream and the receiver taps **Escape** to cancel Wispr Flow's active recording, then releases Fn (~250 ms decision window) |
+| Double-tap **BOOT** while hands-free/wake recording | **Submit**: ends the stream without Escape so the receiver drains audio, releases Fn, and Wispr pastes normally |
 | Tap **BOOT** <250 ms while push-to-talk is held | Not a tap while held; a held press remains PTT until release |
 | Short-press **PWR** while idle | Toggle wake word `WAKE ON` / `WAKE OFF` (persisted in NVS) |
 | Short-press **PWR** while recording | Cancel: stops the stream and the receiver taps **Escape**, then releases Fn |
@@ -310,7 +311,8 @@ It uses the ES8311 mic codec and the same wake-word detector (8MB PSRAM).
 
 Double-click hands-free latching works on ePaper too (feature parity with Touch-LCD), with a
 ~250 ms hold-off on idle BOOT taps so single-tap Enter and double-click hands-free can be told
-apart. There is still no touch panel on ePaper.
+apart. While hands-free or wake recording, one BOOT tap cancels and a double BOOT tap submits on
+both boards. There is still no touch panel on ePaper.
 
 ## Wake word: "hey rick"
 

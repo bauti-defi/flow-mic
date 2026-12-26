@@ -451,6 +451,8 @@ typedef enum {
 typedef struct {
     gesture_t state;
     int64_t press_us, release_us, latched_us;
+    bool stop_pending, stop_submit, stop_cancel;
+    int64_t stop_release_us;
 } gesture_ctx_t;
 
 #ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
@@ -476,13 +478,45 @@ static void gesture_step(gesture_ctx_t *g, bool pressed, int64_t now) {
         if (!pressed) g->state = G_LATCHED;
         break;
     case G_LATCHED:
-        if (pressed) g->state = G_STOP;
-        else if (now - g->latched_us > HANDSFREE_MAX_US) g->state = G_IDLE;
+        if (pressed) {
+            g->state = G_STOP;
+            g->stop_pending = false;
+            g->stop_submit = false;
+            g->stop_cancel = false;
+        } else if (now - g->latched_us > HANDSFREE_MAX_US) {
+            g->state = G_IDLE;
+        }
         break;
     case G_STOP:
-        if (!pressed) g->state = G_IDLE;
+        // One tap while hands-free = cancel; two taps = submit. Keep streaming
+        // for CLICK_GAP_US so the second tap can be recognized.
+        if (pressed) {
+            if (g->stop_pending) {
+                g->stop_pending = false;
+                g->stop_submit = true;
+            }
+        } else if (g->stop_submit) {
+            g->stop_submit = false;
+            g->state = G_IDLE;
+        } else if (g->stop_pending) {
+            if (now - g->stop_release_us >= CLICK_GAP_US) {
+                g->stop_pending = false;
+                g->state = G_IDLE;
+                g->stop_cancel = true;
+            }
+        } else {
+            g->stop_pending = true;
+            g->stop_release_us = now;
+        }
+        if (g->state == G_STOP && now - g->latched_us > HANDSFREE_MAX_US) {
+            g->state = G_IDLE;
+            g->stop_pending = false;
+            g->stop_submit = false;
+        }
         break;
     case G_CANCEL:
+        g->stop_pending = false;
+        g->stop_submit = false;
         if (!pressed) g->state = G_IDLE;
         break;
     }
@@ -571,8 +605,10 @@ static void audio_task(void *arg) {
         }
 
         const int64_t now = esp_timer_get_time();
+        bool stop_cancel_event = false;
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
         bool tap_event = false;
+        bool wake_submit_event = false;
 #endif
         bool pressed;
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
@@ -585,7 +621,16 @@ static void audio_task(void *arg) {
         if (press_edge) {
             talk_raw_press_us = now;
             if (gesture.state == G_LATCHED) {
-                gesture.state = G_STOP;  // stop latched hands-free on release
+                gesture.state = G_STOP;
+                gesture.stop_pending = false;
+                gesture.stop_submit = false;
+                gesture.stop_cancel = false;
+            } else if (gesture.state == G_STOP && gesture.stop_pending) {
+                gesture.stop_pending = false;
+                gesture.stop_submit = true;
+            } else if (gesture.stop_pending && wake_active) {
+                gesture.stop_pending = false;
+                gesture.stop_submit = true;
             } else if (tap_pending && gesture.state == G_IDLE && !wake_active) {
                 tap_pending = false;
                 second_tap_down = true;
@@ -593,13 +638,24 @@ static void audio_task(void *arg) {
         }
         if (raw_talk && gesture.state == G_IDLE && now - talk_raw_press_us >= EPAPER_PTT_HOLD_US) {
             second_tap_down = false;
+            gesture.stop_pending = false;
+            gesture.stop_submit = false;
             gesture.state = G_HOLD;
             gesture.press_us = talk_raw_press_us;
         }
         if (release_edge) {
             const int64_t held = now - talk_raw_press_us;
-            if (gesture.state == G_HOLD || gesture.state == G_STOP || gesture.state == G_CANCEL) {
+            if (gesture.state == G_HOLD || gesture.state == G_CANCEL) {
                 gesture.state = G_IDLE;
+            } else if (gesture.state == G_STOP) {
+                if (gesture.stop_submit) {
+                    gesture.stop_submit = false;
+                    gesture.state = G_IDLE;  // double-tap while recording = submit
+                    ESP_LOGI(TAG, "BOOT double-tap: submit");
+                } else if (!gesture.stop_pending) {
+                    gesture.stop_pending = true;
+                    gesture.stop_release_us = now;
+                }
             } else if (held < EPAPER_PTT_HOLD_US) {
                 if (second_tap_down) {
                     second_tap_down = false;
@@ -607,7 +663,13 @@ static void audio_task(void *arg) {
                     gesture.latched_us = now;
                     ESP_LOGI(TAG, "BOOT double-click: hands-free");
                 } else if (wake_active) {
-                    tap_event = true;  // submit the active wake session immediately
+                    if (gesture.stop_submit) {
+                        gesture.stop_submit = false;
+                        wake_submit_event = true;  // double-tap during wake = submit
+                    } else if (!gesture.stop_pending) {
+                        gesture.stop_pending = true;
+                        gesture.stop_release_us = now;
+                    }
                 } else if (gesture.state == G_IDLE) {
                     tap_pending = true;
                     tap_release_us = now;
@@ -622,13 +684,33 @@ static void audio_task(void *arg) {
             tap_pending = false;
             tap_event = true;
         }
+        if (gesture.stop_pending && !raw_talk && now - gesture.stop_release_us >= CLICK_GAP_US) {
+            gesture.stop_pending = false;
+            gesture.stop_submit = false;
+            if (wake_active) {
+                stop_cancel_event = true;
+            } else if (gesture.state == G_STOP) {
+                gesture.state = G_IDLE;
+                stop_cancel_event = true;
+            }
+        }
         if (gesture.state == G_LATCHED && now - gesture.latched_us > HANDSFREE_MAX_US) {
             gesture.state = G_IDLE;
+            gesture.stop_pending = false;
+            gesture.stop_submit = false;
         }
-        if (gesture.state == G_CANCEL && !raw_talk) gesture.state = G_IDLE;
+        if (gesture.state == G_CANCEL && !raw_talk) {
+            gesture.state = G_IDLE;
+            gesture.stop_pending = false;
+            gesture.stop_submit = false;
+        }
 #else
         pressed = ptt_pressed();
         gesture_step(&gesture, pressed, now);
+        if (gesture.stop_cancel) {
+            gesture.stop_cancel = false;
+            stop_cancel_event = true;
+        }
 #endif
         struct sockaddr_in dst;
         const bool have_peer = peer_get(&dst, was_talking);
@@ -754,6 +836,7 @@ static void audio_task(void *arg) {
             else if (!wake_speech && now - wake_start_us >= WAKE_NO_SPEECH_US) why = "no speech";
             else if (wake_speech && now - wake_last_speech_us >= WAKE_SILENCE_US) why = "silence";
             else if (now - wake_start_us >= WAKE_SESSION_MAX_US) why = "timeout";
+            if (why && gesture.stop_pending) why = NULL;  // wait out BOOT tap decision
             if (why) {
                 ESP_LOGI(TAG, "wake session end (%s)", why);
                 wake_active = false;
@@ -763,19 +846,19 @@ static void audio_task(void *arg) {
             }
         }
 
-        // Submit/Cancel: LCD PLUS button; on ePaper BOOT tap = submit during a wake session,
-        // Enter while idle, and PWR tap = cancel while recording. Cancel taps Escape and ends
-        // Wispr Flow's recording; Enter asks the Mac to tap Return. Submit ends the wake stream
-        // without Escape so the receiver drains audio, releases Fn, and Wispr pastes normally.
+        // Submit/Cancel: a single BOOT tap while recording cancels (Escape); a BOOT double-tap
+        // while recording submits (ends stream so the receiver drains audio, releases Fn, and
+        // Wispr pastes). Idle BOOT tap = Enter. LCD PLUS tap still cancels while recording and
+        // taps Return while idle; ePaper PWR tap cancels while recording.
         const bool recording = gesture.state != G_IDLE || wake_active;
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
         const bool pwr_cancel = atomic_exchange(&s_cancel_request, false);
-        const bool boot_submit = tap_event && wake_active;
-        const bool cancel_event = (pwr_cancel && recording) || (tap_event && recording && !wake_active);
+        const bool boot_submit = wake_submit_event && wake_active;
+        const bool cancel_event = (pwr_cancel && recording) || stop_cancel_event;
         const bool enter_event = tap_event && !recording;
-        if (tap_event) {
-            ESP_LOGI(TAG, "BOOT tap: %s", wake_active ? "submit" : (recording ? "cancel" : "enter"));
-        }
+        if (tap_event) ESP_LOGI(TAG, "BOOT tap: enter");
+        if (stop_cancel_event) ESP_LOGI(TAG, "BOOT tap: cancel");
+        if (wake_submit_event) ESP_LOGI(TAG, "BOOT double-tap: submit");
         if (pwr_cancel) ESP_LOGI(TAG, "PWR tap: %s", recording ? "cancel" : "ignored");
         if (boot_submit) {
             wake_active = false;
@@ -789,7 +872,7 @@ static void audio_task(void *arg) {
         const bool enter_down = gpio_get_level(PIN_BTN_ENTER) == 0;
         const bool enter_event = enter_down && !enter_prev;
         enter_prev = enter_down;
-        const bool cancel_event = enter_event && recording;
+        const bool cancel_event = (enter_event && recording) || stop_cancel_event;
         const bool boot_submit = false;
         (void)boot_submit;
 #endif
@@ -823,6 +906,8 @@ static void audio_task(void *arg) {
                 ww_streaming = false;
             }
             gesture.state = G_CANCEL;  // stop streaming immediately; wait out a held button
+            gesture.stop_pending = false;
+            gesture.stop_submit = false;
             ESP_LOGI(TAG, "recording canceled");
         } else if (enter_event) {
             if (have_peer && session_valid) {
@@ -2400,9 +2485,9 @@ static void epaper_ui_task(void *arg) {
 
         epaper_fill_rect(8, 160, 192, 161, true);
         if (talking && hf) {
-            epaper_text(8, 164, "BOOT TAP SUBMIT", 1, true);
-            epaper_text(8, 174, "PWR TAP CANCEL", 1, true);
-            epaper_text(8, 184, "HOLD BOTH 3S OFF", 1, true);
+            epaper_text(8, 164, "BOOT TAP CANCEL", 1, true);
+            epaper_text(8, 174, "BOOT 2X SEND", 1, true);
+            epaper_text(8, 184, "PWR CANCEL 3S OFF", 1, true);
         } else if (talking) {
             epaper_text(8, 164, "RELEASE BOOT SEND", 1, true);
             epaper_text(8, 174, "PWR TAP CANCEL", 1, true);
