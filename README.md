@@ -271,10 +271,11 @@ when an authenticated receiver session exists (the session is re-checked before 
   any time.
   The screen toggle requires a deliberate 350–1200 ms press (toggle on release), ignores the first
   1.2 s after boot, and ignores contacts during/just after loud audio. This replaces the old
-  two-poll "any tap" behavior after a live loud-transient test captured a ghost touch toggling
-  `HEY RICK` on (`wake word: enabled (touch)`), independently of wake detection; this is
-  consistent with the reported table set-down false toggle. A short middle-PWR press still toggles
-  immediately.
+  two-poll "any tap" behavior after serial logged an unexpected touch toggle during loud TTS
+  playback (`wake word: enabled (touch)`); the cause is unconfirmed (spurious touch event,
+  acoustic/vibration coupling, or external handling). The new press-and-hold gesture and
+  loud-audio guard are implemented but not yet confirmed physically. A short middle-PWR press
+  still toggles immediately.
 - **Limitations (experimental):** the model is trained from synthetic macOS TTS voices plus
   augmentation. At the current 0.50 / N=1 operating point, `eval_ref.py` measures recall 102/102
   (1.0000), 227 false triggers over 928.3 s of synthetic negative streams (~880 false
@@ -286,8 +287,8 @@ when an authenticated receiver session exists (the session is re-checked before 
   produced 0.85 at peak 1744 (confirmed speech; the 10 s boot guard ignores it). With the 1500
   peak gate, 10 s boot guard, and activity-gated front end, a deliberate "hey rick" at 109 s
   logged score 0.71 / peak 3714 and opened hands-free (`6.7 s, 670 packets, 0 lost, peak -2.8
-  dBFS`); the 109 s idle before it had no false triggers. The original two-poll touch toggle
-  was exercised live and captured a ghost touch toggling wake on during a loud transient, so the
+  dBFS`); the 109 s idle before it had no false triggers. During a loud TTS playback test, serial
+  logged an unexpected touch toggle (`wake word: enabled (touch)`; cause unconfirmed), so the
   touch path was hardened (see the toggle bullet); the new press-and-hold gesture and PWR
   short-press toggle still need deliberate live confirmation. User-reported random false triggers at
   0.50 (including a set-down on a table) motivated the 150 ms activity gate. On held-out
