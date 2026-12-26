@@ -1165,7 +1165,12 @@ static void wifi_provision_task(void *arg) {
     }
     setvbuf(stdin, NULL, _IONBF, 0);
     char line[384];
-    while (fgets(line, sizeof line, stdin)) {
+    for (;;) {
+        if (!fgets(line, sizeof line, stdin)) {
+            clearerr(stdin);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
         char *save = NULL;
         char *cmd = strtok_r(line, " \t\r\n", &save);
         char *arg1 = strtok_r(NULL, " \t\r\n", &save);
@@ -1227,7 +1232,6 @@ static void wifi_provision_task(void *arg) {
             fflush(stdout);
         }
     }
-    vTaskDelete(NULL);
 }
 
 // Start the radio before identity_init() so esp_fill_random() has true entropy for first-boot keygen.
