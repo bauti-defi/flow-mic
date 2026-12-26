@@ -35,12 +35,16 @@ names, and local machine paths are intentionally not recorded here.
   `scripts/pair-device.sh` (pins computer public key on device and device public key on Mac);
   erase device NVS with `--erase` and re-pair to reset. No PSK or shared secret exists.
 - Wake word: small on-device CNN (model_v3, 8893 params, ~36 KB weights, ~93 KB PSRAM buffers).
-  Shipped operating point is 0.50 / N=1 with the 1500 peak gate and 10 s boot guard. Held-out
-  synthetic-TTS metrics at the earlier 0.97 point: recall 0.8137 (83/102), 29 false triggers over
-  928.3 s (~112.46/h), 11/72 hard-negative clips triggered; real-voice recall and real-room false
-  triggers are only lightly measured. Live validation: touch toggle enabled/disabled, ~109 s idle
-  with no false hits, deliberate "hey rick" logged `score 0.71 peak 3714 peer 1 sess 1`, opened
-  hands-free, talk ended after 6.7 s with 670 packets, 0 lost, peak -2.8 dBFS.
+  Shipped operating point is 0.50 / N=1 with the 1500 peak gate, 10 s boot guard, and 150 ms
+  speech-level activity gate in the 800 ms model window. Held-out synthetic-TTS metrics: recall
+  102/102, 227 false triggers over 928.3 s (~880/h), 29/72 hard-negative clips; the 0.97 / N=1
+  point measured recall 0.8137 (83/102) and 112.46 false triggers/h. Real-voice recall and
+  real-room false-trigger rate are lightly measured. Live validation: deliberate "hey rick"
+  logged `score 0.71 peak 3714 peer 1 sess 1`; TTS playback logged accepted `score 0.89 peak 3720
+  active 41` and rejected `score 0.88 active 35; peak/peer/session` with the receiver offline.
+  Touch toggle was changed from two-poll tap to a 350-1200 ms press-and-hold with a 500 ms
+  loud-audio guard after serial logged an unexpected `wake word: enabled (touch)` during loud TTS
+  playback (cause unconfirmed); the new gesture and table set-down case await physical confirmation.
 - Buttons: holding BOOT logged `talk start` / `talk end: 3.9s, 387 packets, 0 lost, peak -2.0 dBFS`.
   PLUS during active dictation logged `enter queued (dictation active)` then `enter` after Fn
   release plus the 0.4 s delay; standalone PLUS logged `enter`.

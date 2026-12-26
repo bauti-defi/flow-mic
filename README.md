@@ -213,7 +213,7 @@ To use the device as a plain microphone without Wispr, run the receiver with
 | Tap **right PLUS** while recording | Cancel the recording: stops the stream (PTT, hands-free, or wake session) and the receiver taps **Escape** to cancel Wispr Flow's active recording, then releases Fn. Authenticated; requires Accessibility permission |
 | Tap **right PLUS** while idle | Tap Enter on the Mac (submit / newline in the focused app). Authenticated; requires Accessibility permission. If a dictation session is still active (or just ended), the Return is deferred until Fn is released plus `FLOWMIC_ENTER_DELAY` (default 0.4 s) so Wispr Flow finishes pasting first |
 | Say **"hey rick"** (when `HEY RICK ON`) | Hands-free dictation that stops itself after ~1.5 s of silence (25 s max) |
-| Tap screen or short-press **middle PWR** (while idle) | Toggle wake word `HEY RICK ON` / `HEY RICK OFF` (persisted in NVS) |
+| Press and hold screen ~0.4 s (toggle on release) or short-press **middle PWR** (while idle) | Toggle wake word `HEY RICK ON` / `HEY RICK OFF` (persisted in NVS) |
 | Hold **middle PWR** 3 s | Power off (on battery) |
 | Press **middle PWR** | Power on |
 
@@ -331,7 +331,7 @@ The firmware defaults to the Waveshare ESP32-S3-Touch-LCD-1.54 pinout. To port i
 2. Hardware assumptions in `firmware/main/main.c`: an ES7210 I2S microphone ADC on I2C (the two mics
    are mixed to mono), an ST7789 240×240 SPI LCD, three active-low buttons (left BOOT = talk,
    right PLUS = Enter/submit, middle PWR = power + wake toggle), a CST816S capacitive touch panel
-   on the shared I2C bus (tap toggles the wake word), a charging-status input, and a Li-ion
+   on the shared I2C bus (~0.4 s press toggles the wake word), a charging-status input, and a Li-ion
    battery on a 1/3 divider on ADC1. If your board has a different mic codec, display, or divider
    ratio, adapt `mic_init()`, `lcd_init()`, `touch_init()`, and `battery_task()`.
 3. The mDNS name defaults to `flowmic.local`. If you run several devices on one LAN, change
@@ -386,8 +386,8 @@ The firmware defaults to the Waveshare ESP32-S3-Touch-LCD-1.54 pinout. To port i
   missing` if PostEvent access was revoked (see above). On the device, `enter ignored: no session`
   means the receiver is not connected/authenticated; a successful tap logs `enter sent` on the
   device and `enter` in the receiver log.
-- **Wake word doesn't trigger.** Check the idle footer says `HEY RICK ON`; tap the screen or
-  short-press middle PWR to toggle (badge updates). The receiver must be connected (`SYSTEM NOMINAL`).
+- **Wake word doesn't trigger.** Check the idle footer says `HEY RICK ON`; press and hold the screen
+  ~0.4 s or short-press middle PWR to toggle (badge updates). The receiver must be connected (`SYSTEM NOMINAL`).
   Speak "hey rick" clearly from ~0.5-1 m; the synthetic-trained model may miss some voices/accents.
   See `tools/wakeword/README.md` to retrain.
 

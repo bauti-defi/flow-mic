@@ -101,7 +101,7 @@ Audit date: 2026-12-26. What the project exposes on the Mac and on the LAN, and 
   signatures prevent MITM, and ephemeral ECDH + GCM prevent decryption.
 - **Wake word:** classified on-device (small CNN, weights in flash, buffers in PSRAM); no audio
   leaves the device unless a push-to-talk, hands-free, or wake-word session is active. Wake-word
-  detection runs only when enabled (toggle tap / short PWR press; persisted in NVS) while idle;
+  detection runs only when enabled (toggle ~0.4 s screen press / short PWR press; persisted in NVS) while idle;
   a trigger starts a talk session only if an authenticated receiver session exists, so it cannot
   open the mic without a connected host.
 - **No inbound surface beyond port 47800:** unauthenticated packets are dropped; they can only

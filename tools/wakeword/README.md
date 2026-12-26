@@ -183,7 +183,7 @@ operating point measured recall 0.8137 (83/102) and 112.46 false triggers/hour. 
   explicitly); keep it off in noisy rooms.
 - Detection is fixed to the phrase `"hey rick"`. The hard-negative list is finite synthetic
   speech, so real conversation can still trigger false positives; keep it off in noisy rooms and
-  toggle with a screen tap or short middle-PWR press.
+  toggle with a ~0.4 s screen press-and-hold or short middle-PWR press.
 - Changing the phrase, voices, hard negatives, or model architecture requires editing the
   Python scripts and matching the firmware (`wakeword.c` has compile-time checks against the
   exported architecture).
