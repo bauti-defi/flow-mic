@@ -69,6 +69,8 @@ This writes `~/.config/espmic/wifi_secrets.h` and `~/.config/espmic/psk` (both m
 outside the repo. `psk` is a random 32-byte pre-shared key (64 hex chars) shared by the firmware and
 the receiver for encrypting the link; re-running the script keeps an existing `psk`. The firmware
 build reads the files from there, or from `$ESPMIC_SECRETS_DIR`. Never put credentials in the repo.
+For unattended setup, pass `ESPMIC_WIFI_SSID` and `ESPMIC_WIFI_PASS` in the environment instead of
+typing them.
 
 ### 4. Build and flash the firmware
 
@@ -138,15 +140,48 @@ To use the device as a plain microphone without Wispr, run the receiver with
 | Hold **PWR** 3 s | Power off (on battery) |
 | Press PWR | Power on |
 
-The screen is a monochrome green phosphor CRT scope: live waveform with fading trails, grid and
-centreline, segmented VU meter, frequency / amplitude / dB readouts and battery.
+The screen is a phosphor CRT scope: live waveform with fading trails, grid and centreline,
+segmented VU meter, frequency / amplitude / dB readouts and battery — green while idle, red while
+the microphone is open.
 
-Recording state is unmistakable: while streaming (the button is held or hands-free is active) the
-header becomes an inverse-video `REC` / `TX ACTIVE` banner that pulses, the scope frame brightens,
-and the footer reads `RECORDING` with a solid indicator. Idle it shows `SIGNAL INPUT` and a dim
-`STANDBY` footer, plus the link state: `SYSTEM NOMINAL` (ready), `AWAITING HOST` (receiver not
-running or unreachable), `NO CARRIER` (button held without a Mac), or `LINK DOWN`. With no audio it
-shows a faint idle sine and `--- HZ`.
+Microphone-open state is unmistakable: while streaming (the button is held or hands-free is active)
+the entire screen switches from green to red phosphor, a tall pulsing inverse-video `REC` /
+`MIC OPEN` banner replaces the header, a thick pulsing border wraps both the screen and the scope,
+and a solid inverse footer reads `MIC OPEN` with the current mode (`PUSH-TO-TALK` or `HANDS-FREE`).
+Idle, the screen is green and shows `SIGNAL INPUT` and a dim `STANDBY` footer, plus the link state:
+`SYSTEM NOMINAL` (ready), `AWAITING HOST` (receiver not running or unreachable), `NO CARRIER`
+(button held without a Mac), or `LINK DOWN`. With no audio it shows a faint idle sine and `--- HZ`.
+
+## Using another board
+
+The firmware defaults to the Waveshare ESP32-S3-Touch-LCD-1.54 pinout. To port it:
+
+1. Run `idf.py menuconfig` → **ESP-Mic board configuration** and set the GPIOs (and the battery ADC
+   channel) for your board. Defaults:
+
+   | Signal | GPIO | Signal | GPIO |
+   |---|---|---|---|
+   | Power latch | 2 | I2S MCLK | 8 |
+   | Battery ADC (ADC1_CH0) | 1 | I2S BCLK | 9 |
+   | Charging (active low) | 3 | I2S WS | 10 |
+   | PWR button | 5 | I2S DIN | 11 |
+   | KEY button | 4 | Speaker PA | 7 |
+   | BOOT button | 0 | LCD CS | 21 |
+   | I2C SDA | 42 | LCD MOSI | 39 |
+   | I2C SCL | 41 | LCD CLK | 38 |
+   | LCD DC | 45 | LCD RST | 40 |
+   | LCD BL | 46 | | |
+
+2. Hardware assumptions in `firmware/main/main.c`: an ES7210 I2S microphone ADC on I2C (the two mics
+   are mixed to mono), an ST7789 240×240 SPI LCD, two active-low buttons (KEY and BOOT both act as
+   push-to-talk), a charging-status input, and a Li-ion battery on a 1/3 divider on ADC1. If your
+   board has a different mic codec, display, or divider ratio, adapt `mic_init()`, `lcd_init()`,
+   and `battery_task()`.
+3. The mDNS name defaults to `espmic.local`. If you run several devices on one LAN, change
+   **mDNS hostname** in `menuconfig` and start the Mac receiver with `ESPMIC_HOST=<host>.local`.
+4. The Mac side (`mac/driver` uses a BlackHole-derived HAL plug-in and `mac/receiver` is Swift) is
+   macOS-only; the firmware itself only needs ESP-IDF ≥ 5.5, < 5.6 and the components pinned in
+   `firmware/main/idf_component.yml` (`esp_codec_dev`, `mdns`).
 
 ## Troubleshooting
 
@@ -167,6 +202,9 @@ shows a faint idle sine and `--- HZ`.
 - **Bench test without pressing buttons.** `idf.py -DESPMIC_SELFTEST=1 build flash` simulates a
   button hold for 8 s out of every 12 s (the Mac presses Fn on every simulated talk, so stop the
   receiver first if you don't want Wispr triggered). Rebuild with `-DESPMIC_SELFTEST=0` afterwards.
+- **Receiver after a device reboot drops audio silently.** Fixed: a new device nonce/session resets
+  the audio replay window. If you see `dropped N replayed/out-of-order audio packet(s)` in the log,
+  check for Wi-Fi packet reordering or a duplicate sender.
 
 ## Security model
 

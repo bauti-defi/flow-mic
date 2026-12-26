@@ -9,9 +9,18 @@ export LC_ALL=C  # SSID/password limits are in bytes, not characters
 dir="${ESPMIC_SECRETS_DIR:-$HOME/.config/espmic}"
 file="$dir/wifi_secrets.h"
 
-read -r -p "Wi-Fi network name (2.4 GHz): " ssid
-read -r -s -p "Wi-Fi password: " pass
-echo
+# Non-interactive: set ESPMIC_WIFI_SSID and ESPMIC_WIFI_PASS in the environment.
+if [ -n "${ESPMIC_WIFI_SSID:-}" ]; then
+    ssid="$ESPMIC_WIFI_SSID"
+else
+    read -r -p "Wi-Fi network name (2.4 GHz): " ssid
+fi
+if [ -n "${ESPMIC_WIFI_PASS:-}" ]; then
+    pass="$ESPMIC_WIFI_PASS"
+else
+    read -r -s -p "Wi-Fi password: " pass
+    echo
+fi
 
 for v in "$ssid" "$pass"; do
     case "$v" in *\"*|*\\*) echo "names/passwords containing \" or \\ are not supported" >&2; exit 1 ;; esac

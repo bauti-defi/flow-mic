@@ -41,30 +41,34 @@
 #include "mbedtls/md.h"
 #include "mdns.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
 #include "wifi_secrets.h"  // WIFI_SSID / WIFI_PASS / ESPMIC_PSK, outside the repo
 
 static const char *TAG = "espmic";
 
-// ---- Board pins (Waveshare ESP32-S3-Touch-LCD-1.54) ----
-#define PIN_POWER_LATCH GPIO_NUM_2  // must be high to stay powered on battery
-#define PIN_BAT_ADC     GPIO_NUM_1  // ADC1_CH0, battery voltage / 3
-#define PIN_CHARGING    GPIO_NUM_3  // low while charging
-#define PIN_BTN_PWR     GPIO_NUM_5
-#define PIN_BTN_KEY     GPIO_NUM_4
-#define PIN_BTN_BOOT    GPIO_NUM_0
-#define PIN_I2C_SDA     GPIO_NUM_42
-#define PIN_I2C_SCL     GPIO_NUM_41
-#define PIN_I2S_MCLK    GPIO_NUM_8
-#define PIN_I2S_BCLK    GPIO_NUM_9
-#define PIN_I2S_WS      GPIO_NUM_10
-#define PIN_I2S_DIN     GPIO_NUM_11
-#define PIN_SPK_PA      GPIO_NUM_7
-#define PIN_LCD_CS      GPIO_NUM_21
-#define PIN_LCD_MOSI    GPIO_NUM_39
-#define PIN_LCD_CLK     GPIO_NUM_38
-#define PIN_LCD_DC      GPIO_NUM_45
-#define PIN_LCD_RST     GPIO_NUM_40
-#define PIN_LCD_BL      GPIO_NUM_46
+// ---- Board pins ----
+// Defaults match the Waveshare ESP32-S3-Touch-LCD-1.54; change them with
+// `idf.py menuconfig` -> "ESP-Mic board configuration" (main/Kconfig.projbuild).
+#define PIN_POWER_LATCH ((gpio_num_t)CONFIG_ESPMIC_PIN_POWER_LATCH)  // high keeps battery power on
+#define PIN_BAT_ADC     ((gpio_num_t)CONFIG_ESPMIC_PIN_BAT_ADC)      // battery voltage / 3
+#define PIN_CHARGING    ((gpio_num_t)CONFIG_ESPMIC_PIN_CHARGING)     // low while charging
+#define PIN_BTN_PWR     ((gpio_num_t)CONFIG_ESPMIC_PIN_BTN_PWR)
+#define PIN_BTN_KEY     ((gpio_num_t)CONFIG_ESPMIC_PIN_BTN_KEY)
+#define PIN_BTN_BOOT    ((gpio_num_t)CONFIG_ESPMIC_PIN_BTN_BOOT)
+#define PIN_I2C_SDA     ((gpio_num_t)CONFIG_ESPMIC_PIN_I2C_SDA)
+#define PIN_I2C_SCL     ((gpio_num_t)CONFIG_ESPMIC_PIN_I2C_SCL)
+#define PIN_I2S_MCLK    ((gpio_num_t)CONFIG_ESPMIC_PIN_I2S_MCLK)
+#define PIN_I2S_BCLK    ((gpio_num_t)CONFIG_ESPMIC_PIN_I2S_BCLK)
+#define PIN_I2S_WS      ((gpio_num_t)CONFIG_ESPMIC_PIN_I2S_WS)
+#define PIN_I2S_DIN     ((gpio_num_t)CONFIG_ESPMIC_PIN_I2S_DIN)
+#define PIN_SPK_PA      ((gpio_num_t)CONFIG_ESPMIC_PIN_SPK_PA)
+#define PIN_LCD_CS      ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_CS)
+#define PIN_LCD_MOSI    ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_MOSI)
+#define PIN_LCD_CLK     ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_CLK)
+#define PIN_LCD_DC      ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_DC)
+#define PIN_LCD_RST     ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_RST)
+#define PIN_LCD_BL      ((gpio_num_t)CONFIG_ESPMIC_PIN_LCD_BL)
+#define BAT_ADC_CHANNEL ((adc_channel_t)CONFIG_ESPMIC_BAT_ADC_CHANNEL)
 
 // ---- Audio / protocol ----
 #define SAMPLE_RATE      48000
@@ -142,12 +146,13 @@ static int16_t s_ring[SCOPE_SAMPLES * 2];  // recent mono samples (audio task wr
 static atomic_uint s_ring_w;
 static uint8_t *s_lum;      // current frame intensity (HUD + grid)
 static uint8_t *s_persist;  // phosphor trail of the waveform, decays every frame
-static uint16_t s_pal[64];  // green phosphor ramp, panel byte order
+static uint16_t s_pal[2][64];  // [0] green standby, [1] red mic-open, panel byte order
 static int16_t s_scope[SCOPE_SAMPLES];
 
 static atomic_bool s_wifi_up;
 static atomic_bool s_talking;
 static atomic_bool s_ptt;
+static atomic_bool s_handsfree;
 static atomic_int s_battery = 255;
 static atomic_bool s_charging;
 
@@ -387,6 +392,7 @@ static void audio_task(void *arg) {
         const bool talking = ptt && have_peer;
         if (!have_peer && !pressed) gesture.state = G_IDLE;  // nobody listening: don't latch
         atomic_store(&s_ptt, ptt);
+        atomic_store(&s_handsfree, handsfree);
 
         if (talking != was_talking) {
             // Power save delays the radio; keep it awake only while streaming.
@@ -523,7 +529,7 @@ static void wifi_init(void) {
     ESP_ERROR_CHECK(esp_wifi_start());
 
     ESP_ERROR_CHECK(mdns_init());
-    ESP_ERROR_CHECK(mdns_hostname_set("espmic"));
+    ESP_ERROR_CHECK(mdns_hostname_set(CONFIG_ESPMIC_MDNS_HOST));
     ESP_ERROR_CHECK(mdns_instance_name_set("Waveshare Mic"));
     ESP_ERROR_CHECK(mdns_service_add(NULL, "_espmic", "_udp", UDP_PORT, NULL, 0));
 }
@@ -638,14 +644,14 @@ static void battery_task(void *arg) {
     const adc_oneshot_unit_init_cfg_t unit = {.unit_id = ADC_UNIT_1};
     ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit, &adc));
     const adc_oneshot_chan_cfg_t ch = {.atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT};
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc, ADC_CHANNEL_0, &ch));
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc, BAT_ADC_CHANNEL, &ch));
     adc_cali_handle_t cali = NULL;
-    const adc_cali_curve_fitting_config_t cc = {.unit_id = ADC_UNIT_1, .chan = ADC_CHANNEL_0, .atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT};
+    const adc_cali_curve_fitting_config_t cc = {.unit_id = ADC_UNIT_1, .chan = BAT_ADC_CHANNEL, .atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT};
     const bool calibrated = adc_cali_create_scheme_curve_fitting(&cc, &cali) == ESP_OK;
 
     for (;;) {
         int raw = 0, mv = 0;
-        if (calibrated && adc_oneshot_read(adc, ADC_CHANNEL_0, &raw) == ESP_OK && adc_cali_raw_to_voltage(cali, raw, &mv) == ESP_OK) {
+        if (calibrated && adc_oneshot_read(adc, BAT_ADC_CHANNEL, &raw) == ESP_OK && adc_cali_raw_to_voltage(cali, raw, &mv) == ESP_OK) {
             const int bat_mv = mv * 3;  // on-board 1/3 divider
             int pct = (bat_mv - 3300) * 100 / (4200 - 3300);
             pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
@@ -808,6 +814,38 @@ static void ui_text_set(int x, int y, const char *s, uint8_t v) {
     }
 }
 
+static void ui_text_set_right(int xr, int y, const char *s, uint8_t v) {
+    ui_text_set(xr - ui_text_w(s), y, s, v);
+}
+
+static int ui_text_scale_w(const char *s, int scale) {
+    const int n = (int)strlen(s);
+    return n > 0 ? n * 6 * scale - scale : 0;
+}
+
+// Scaled inverse-video text (2x for the REC banner).
+static void ui_text_scale_set(int x, int y, const char *s, uint8_t v, int scale) {
+    for (; *s; s++) {
+        const char *p = strchr(FONT_CHARS, *s);
+        const uint8_t *g = FONT_DATA[p ? (size_t)(p - FONT_CHARS) : 0];
+        for (int col = 0; col < 5; col++) {
+            for (int row = 0; row < 7; row++) {
+                if (!(g[col] & (1 << row))) continue;
+                for (int dy = 0; dy < scale; dy++) {
+                    for (int dx = 0; dx < scale; dx++) {
+                        lum_set(x + col * scale + dx, y + row * scale + dy, v);
+                    }
+                }
+            }
+        }
+        x += 6 * scale;
+    }
+}
+
+static void ui_text_scale_right_set(int xr, int y, const char *s, uint8_t v, int scale) {
+    ui_text_scale_set(xr - ui_text_scale_w(s, scale), y, s, v, scale);
+}
+
 static inline void persist_max(int x, int y, uint8_t v) {
     if ((unsigned)x < LCD_W && y >= WAVE_YC - WAVE_HALF && y <= WAVE_YC + WAVE_HALF) {
         uint8_t *p = s_persist + y * LCD_W + x;
@@ -896,14 +934,16 @@ static void ui_idle_wave(float *phase) {
 }
 
 // Scans the intensity buffers out to the panel: barrel bow, noise, flicker,
-// vignette and scanlines, then a 64-step green phosphor ramp.
-static void crt_present(uint32_t frame) {
+// vignette and scanlines, then the active 64-step phosphor ramp
+// (green = idle, red = microphone open).
+static void crt_present(uint32_t frame, bool mic_open) {
     static int dx2[LCD_W];
     static bool dx2_ready = false;
     if (!dx2_ready) {
         for (int x = 0; x < LCD_W; x++) dx2[x] = (x - LCD_W / 2) * (x - LCD_W / 2);
         dx2_ready = true;
     }
+    const uint16_t *pal = s_pal[mic_open ? 1 : 0];
     uint32_t rng = frame * 2654435761u + 0x9E3779B9u;
     if (!rng) rng = 1;
     int flick = 246 + (int)((rng >> 8) % 10);  // 0.96..1.0, subtle uneven flicker
@@ -938,7 +978,7 @@ static void crt_present(uint32_t frame) {
                 v = v * flick >> 8;
                 v = v * vig >> 8;
                 v = v * scan >> 8;
-                row[x] = s_pal[v >> 2];
+                row[x] = pal[v >> 2];
             }
         }
         const esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, yb, LCD_W, yb + h, s_band);
@@ -954,15 +994,23 @@ static void ui_task(void *arg) {
     s_lum = heap_caps_malloc(LCD_W * LCD_H, MALLOC_CAP_8BIT);
     s_persist = heap_caps_calloc(LCD_W * LCD_H, 1, MALLOC_CAP_8BIT);
     assert(s_lum && s_persist);
-    // Green phosphor ramp: #030B05 (background) -> #72FF85 (primary), gamma 1.55.
-    for (int i = 0; i < 64; i++) {
-        const float t = (float)i / 63.0f;
-        const float g = powf(t, 1.55f);
-        const int r = (int)(3 + (114 - 3) * g);
-        const int gg = (int)(11 + (255 - 11) * g);
-        const int b = (int)(5 + (133 - 5) * g);
-        const uint16_t c = (uint16_t)(((r >> 3) << 11) | ((gg >> 2) << 5) | (b >> 3));
-        s_pal[i] = (uint16_t)((c >> 8) | (c << 8));  // panel wants big-endian
+    // 64-step ramps, gamma 1.55, panel big-endian:
+    //   [0] green phosphor  #030B05 -> #72FF85 (standby / mic closed)
+    //   [1] red phosphor    #120202 -> #FF4030 (microphone open)
+    static const uint8_t pal_cfg[2][6] = {
+        {3, 11, 5, 114, 255, 133},
+        {18, 2, 2, 255, 64, 48},
+    };
+    for (int p = 0; p < 2; p++) {
+        for (int i = 0; i < 64; i++) {
+            const float t = (float)i / 63.0f;
+            const float g = powf(t, 1.55f);
+            const int r = (int)(pal_cfg[p][0] + (pal_cfg[p][3] - pal_cfg[p][0]) * g);
+            const int gg = (int)(pal_cfg[p][1] + (pal_cfg[p][4] - pal_cfg[p][1]) * g);
+            const int b = (int)(pal_cfg[p][2] + (pal_cfg[p][5] - pal_cfg[p][2]) * g);
+            const uint16_t c = (uint16_t)(((r >> 3) << 11) | ((gg >> 2) << 5) | (b >> 3));
+            s_pal[p][i] = (uint16_t)((c >> 8) | (c << 8));
+        }
     }
 
     bool pwr_armed = false;  // ignore the press that powered the board on
@@ -1015,19 +1063,26 @@ static void ui_task(void *arg) {
         const bool flash = ((fno / 14) & 1) == 0;  // ~0.5 s blink at ~19 fps
         memset(s_lum, 0, LCD_W * LCD_H);
         if (talking) {
-            // Recording: inverse-video REC banner across the header, pulsing brightness.
-            const uint8_t bar = flash ? 238 : 168;
-            for (int yy = 3; yy <= 14; yy++) {
-                for (int xx = 4; xx <= 235; xx++) lum_set(xx, yy, bar);
+            // Microphone open: red palette, tall pulsing inverse REC/MIC OPEN banner,
+            // thick outer border and scope frame so the state reads at a glance.
+            const uint8_t bar = flash ? 235 : 180;
+            for (int yy = 0; yy <= 18; yy++) {
+                for (int xx = 0; xx < LCD_W; xx++) lum_set(xx, yy, bar);
             }
-            ui_text_set(9, 5, "REC", 0);
-            ui_text_right(232, 5, "TX ACTIVE", 0);
+            ui_text_scale_set(7, 2, "REC", 0, 2);
+            ui_text_scale_right_set(232, 2, "MIC OPEN", 0, 2);
+            for (int t = 0; t < 3; t++) {
+                ui_frame(t, t, LCD_W - 1 - t, LCD_H - 1 - t, t == 0 ? 250 : 205);
+            }
+            for (int t = 0; t < 3; t++) {
+                ui_frame(8 + t, UI_SCOPE_T + t, 231 - t, UI_SCOPE_B - t, flash ? 255 : 205);
+            }
         } else {
             ui_text(8, UI_Y_HDR, "SIGNAL INPUT", 200);
             ui_text_right(232, UI_Y_HDR, ui_status(), 160);
+            ui_hline(UI_Y_SEP1, 8, 232, 60);
+            ui_frame(8, UI_SCOPE_T, 231, UI_SCOPE_B, 44);
         }
-        ui_hline(UI_Y_SEP1, 8, 232, 60);
-        ui_frame(8, UI_SCOPE_T, 231, UI_SCOPE_B, talking ? 155 : 44);
         ui_text(12, UI_LABEL_Y, "ACOUSTIC MONITOR", 120);
         ui_text_right(228, UI_LABEL_Y, "GAIN 30DB", 120);
         ui_grid();
@@ -1046,17 +1101,26 @@ static void ui_task(void *arg) {
         ui_text(172, UI_RD_VALUE_Y, v3, 215);
         ui_hline(UI_Y_SEP2, 8, 232, 45);
 
-        const uint8_t ind = talking ? 245 : (flash ? 170 : 28);
-        for (int yy = UI_FOOT_Y + 1; yy < UI_FOOT_Y + 6; yy++) {
-            for (int xx = 8; xx < 13; xx++) lum_max(xx, yy, ind);
+        if (talking) {
+            // Full-width inverse footer band: MIC OPEN left, gesture mode right.
+            for (int yy = UI_FOOT_Y - 2; yy <= UI_FOOT_Y + 8; yy++) {
+                for (int xx = 0; xx < LCD_W; xx++) lum_set(xx, yy, 232);
+            }
+            ui_text_set(8, UI_FOOT_Y, "MIC OPEN", 0);
+            ui_text_set_right(232, UI_FOOT_Y, atomic_load(&s_handsfree) ? "HANDS-FREE" : "PUSH-TO-TALK", 0);
+        } else {
+            const uint8_t ind = flash ? 170 : 28;
+            for (int yy = UI_FOOT_Y + 1; yy < UI_FOOT_Y + 6; yy++) {
+                for (int xx = 8; xx < 13; xx++) lum_max(xx, yy, ind);
+            }
+            ui_text(18, UI_FOOT_Y, "STANDBY", 130);
+            const int b = atomic_load(&s_battery);
+            if (b == 255) snprintf(batt, sizeof batt, "BAT --%%");
+            else snprintf(batt, sizeof batt, "BAT %d%%%s", b, atomic_load(&s_charging) ? " CHG" : "");
+            ui_text_right(232, UI_FOOT_Y, batt, 140);
         }
-        ui_text(18, UI_FOOT_Y, talking ? "RECORDING" : "STANDBY", talking ? 225 : 130);
-        const int b = atomic_load(&s_battery);
-        if (b == 255) snprintf(batt, sizeof batt, "BAT --%%");
-        else snprintf(batt, sizeof batt, "BAT %d%%%s", b, atomic_load(&s_charging) ? " CHG" : "");
-        ui_text_right(232, UI_FOOT_Y, batt, 140);
 
-        crt_present(fno);
+        crt_present(fno, talking);
 
         ++fps_frames;
         const int64_t now = esp_timer_get_time();
