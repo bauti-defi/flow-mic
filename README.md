@@ -297,8 +297,10 @@ same wake-word detector (8MB PSRAM).
 |---|---|
 | Hold **BOOT** ≥250 ms | Push-to-talk: stream while held; release ends. A move that starts as a tap and stays down becomes PTT once it passes 250 ms |
 | Tap **BOOT** <250 ms while idle | Press Return (Enter/submit) on the Mac |
-| Tap **BOOT** <250 ms while recording | Cancel: stops the stream and the receiver taps **Escape**, then releases Fn |
+| Tap **BOOT** <250 ms during a wake session | Submit: ends the wake stream without Escape; the receiver drains audio, releases Fn, and Wispr pastes normally |
+| Tap **BOOT** <250 ms while push-to-talk is held | Not a tap while held; a held press remains PTT until release |
 | Short-press **PWR** while idle | Toggle wake word `WAKE ON` / `WAKE OFF` (persisted in NVS) |
+| Short-press **PWR** while recording | Cancel: stops the stream and the receiver taps **Escape**, then releases Fn |
 | Hold **BOOT + PWR** together 3 s | Power off (on battery); the latch restores after release if USB power remains |
 | Press **PWR** | Power on |
 | Say **"hey rick"** (when `WAKE ON`) | Hands-free dictation that stops itself after ~1.5 s of silence (25 s max) |
@@ -325,11 +327,16 @@ when an authenticated receiver session exists (the session is re-checked before 
 - **How it behaves:** while idle the device scores every 50 ms (one CNN inference takes ~32 ms on
   this board; the I2S DMA holds 80 ms so capture survives the stall). A trigger requires
   `WW_THRESHOLD` (0.50) with `WW_TRIGGER_COUNT` = 1, a recent input peak of at least 1500
-  (~-27 dBFS), and at least 150 ms of speech-level audio (peak >= 700) in the 800 ms model window.
-  The sustained-activity gate is intended to reject short knocks/handling transients such as
-  setting the device down on a table; real-world confirmation is pending. An accepted trigger
-  starts a hands-free session that ends on ~1.5 s silence, 4 s with no speech, peer loss, button
-  press, or 25 s max, followed by a 1 s cooldown. Wake is ignored for the first 10 s after boot
+  (~-27 dBFS), and at least 250 ms of speech-like frames in the 800 ms model window. A frame counts
+  only when peak >= 700, RMS >= 180, and peak/RMS <= 12; short impulse frames (taps, knocks,
+  handling) have a high peak but low RMS/high crest factor and are excluded. The sustained-activity
+  gate is intended to reject short knocks/handling transients such as setting the device down on a
+  table; real-world confirmation is pending. An accepted trigger
+  starts a hands-free session that ends on ~1.5 s silence, 4 s with no speech, peer loss, a BOOT
+  submit/auto-stop, a PWR cancel, or 25 s max, followed by a 1 s cooldown. On ePaper, BOOT tap
+  during a wake session submits (ends the stream so the receiver releases Fn and pastes), while
+  PWR tap cancels (Escape); the footer changes to `BOOT TAP SUBMIT` / `PWR TAP CANCEL`. Wake is
+  ignored for the first 10 s after boot
   (Wi-Fi connection/first-subscribe transients produced near-silence high scores), and the FFT/mel
   front end + CNN inference only run while audio is active (peak >= 1500), using a 512 ms pre-roll
   ring flushed at activity onset, so an idle quiet room leaves the UI at full speed. Serial logs
@@ -360,7 +367,8 @@ when an authenticated receiver session exists (the session is re-checked before 
   logged an unexpected touch toggle (`wake word: enabled (touch)`; cause unconfirmed), so the
   touch path was hardened (see the toggle bullet); the new press-and-hold gesture and PWR
   short-press toggle still need deliberate live confirmation. User-reported random false triggers at
-  0.50 (including a set-down on a table) motivated the 150 ms activity gate. On held-out
+  0.50 (including a set-down on a table) motivated the activity gate (now 250 ms with RMS/crest
+  impulse rejection). On held-out
   synthetic-TTS positives that gate preserves recall 102/102 at threshold 0.50, while continuous
   negative speech/noise still scores high (~880 false triggers/hour before the gate), so the gate
   targets short transients and real-room false-trigger rate remains lightly measured. Real-world
@@ -402,8 +410,9 @@ Hardware assumptions in `firmware/main/main.c`:
   touch panel (350–1200 ms press toggles wake word), charging-status input, Li-ion battery on a
   1/3 divider.
 - **ePaper V2:** ES8311 mic codec on I2S with MCLK, e-paper driver in `epaper.c` (2D framebuffer
-  plus partial/full refresh), BOOT hold ≥250 ms = PTT and BOOT tap = Enter/Cancel, PWR short press
-  = wake toggle, BOOT+PWR 3 s = power off, battery on a ×2 divider; charging status is unavailable.
+  plus partial/full refresh), BOOT hold ≥250 ms = PTT, BOOT tap = submit during wake / Enter while
+  idle, PWR short press = cancel while recording / wake toggle while idle, BOOT+PWR 3 s = power off,
+  battery on a ×2 divider; charging status is unavailable.
 - Both boards cut the power latch after BOOT+PWR is held 3 s (restoring it after release if USB
   power remains), detect PWR power-on, and keep the speaker PA disabled.
 
@@ -532,7 +541,7 @@ a Wi-Fi sniffer only sees ciphertext and fixed-size headers.
   not send it.
 - **CANCEL** (device → Mac): 28 bytes = header (12, type 5) ‖ AES-256-GCM tag (16, empty plaintext,
   AAD = header). IV = `gcm_iv('A','X', seq)` (distinct from ACK's `'A','C'` to avoid nonce reuse).
-  Sent when Touch-LCD **PLUS** (or ePaper **BOOT** tap) is used while recording (hold-to-talk,
+  Sent when Touch-LCD **PLUS** (or ePaper **PWR**) is used while recording (hold-to-talk,
   hands-free, or wake word). The device stops streaming immediately and ignores a held talk button
   until release; the receiver verifies the tag and a strictly newer sequence, cancels any queued
   Return, stops all active multi-device talkers, taps Escape (keycode 53) to cancel Wispr Flow's
@@ -564,7 +573,7 @@ Bounds are enforced on the Mac, which never trusts the device:
 | Audio-loss release (Fn released after silence) | 1.5 s | — |
 
 The receiver only injects Fn (dictation for Wispr Flow), Return (authenticated ENTER packet from
-Touch-LCD PLUS / ePaper BOOT tap), and Escape (authenticated CANCEL packet while recording), never
+Touch-LCD PLUS / ePaper BOOT tap while idle), and Escape (authenticated CANCEL packet while recording), never
 arbitrary keystrokes. Other environment knobs: `FLOWMIC_HOST` (legacy single-device host override,
 or override when exactly one device is loaded; default hosts come from each device's `host` file),
 `FLOWMIC_SECRETS_DIR`, `FLOWMIC_PTT_KEY=none` (disable Fn; Return stays enabled),

@@ -111,6 +111,8 @@ must be strictly newer (replays dropped).
 Header 12 (type 4, seq = enter seq) ‖ GCM tag 16 (empty plaintext; IV = `gcm_iv('A','E', seq)`;
 AAD = header). Sent when Touch-LCD right PLUS is tapped (or ePaper BOOT is tapped <250 ms) while
 **not** recording during an authenticated session; with no peer/session the device sends nothing.
+On ePaper, a BOOT tap during a wake session does not send ENTER: it ends the wake stream (AUDIO
+`FLAG_END`) so the receiver drains audio and releases Fn to paste; a short PWR tap sends CANCEL.
 Receiver requires a valid tag and strictly newer enter seq, then synthesizes a Return key tap
 (keycode 36). If a dictation session is still active, the Return is queued until Fn is released
 plus `FLOWMIC_ENTER_DELAY` (default 0.4 s). If any paired device has an active talk, ENTER is
@@ -120,7 +122,7 @@ treated as cancel. Missing Accessibility logs `enter key: Accessibility permissi
 
 Header 12 (type 5, seq = cancel seq) ‖ GCM tag 16 (empty plaintext; IV = `gcm_iv('A','X', seq)`;
 AAD = header). Sent when Touch-LCD right PLUS is tapped while recording (hold-to-talk, hands-free,
-or wake session) or ePaper BOOT is tapped <250 ms while recording. The device stops streaming
+or wake session), or ePaper short-presses PWR while recording. The device stops streaming
 immediately (next AUDIO carries `FLAG_END`; a held talk button is ignored until release). Receiver
 requires a valid tag and strictly newer cancel seq, clears any queued Return, stops all active
 peer-device talkers, taps Escape (keycode 53) to cancel Wispr Flow's recording, and releases Fn /

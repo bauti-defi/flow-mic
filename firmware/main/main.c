@@ -112,9 +112,11 @@ static const char *TAG = "flowmic";
 #define PWR_HOLD_OFF_US  (3 * 1000 * 1000LL)
 // Wake-word session ("hey rick"): hands-free stream that stops itself when speech ends.
 #define WAKE_SPEECH_PEAK   700                 // |sample| considered speech activity
+#define WAKE_SPEECH_RMS    180                 // frame RMS floor; knocks have a high peak but low RMS
+#define WAKE_TAP_CREST     12                  // reject impulse frames with peak/RMS above this (tap/knock)
 #define WAKE_MIN_PEAK      1500                // reject near-silence hits; accept confirmed soft speech
 #define WAKE_ACTIVITY_PEAK 1500                // only run wake front end above ambient noise
-#define WAKE_MIN_ACTIVE_FRAMES 15              // require 150 ms of speech-level audio in the 800 ms model window
+#define WAKE_MIN_ACTIVE_FRAMES 25              // require 250 ms of speech-like frames in the 800 ms model window
 #define WAKE_HOLD_US       (600 * 1000LL)      // keep streaming ~0.6 s after loud audio
 #define WAKE_PRE_N         8192                // 512 ms pre-roll at 16 kHz (power of two)
 #define WAKE_BOOT_GUARD_US (10 * 1000 * 1000LL) // ignore boot/Wi-Fi transients
@@ -207,6 +209,9 @@ static atomic_llong s_last_loud_us;
 static atomic_bool s_ptt;
 static atomic_bool s_handsfree;
 static atomic_bool s_wake_on;
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+static atomic_bool s_cancel_request;  // ePaper PWR tap during a recording asks audio_task to cancel
+#endif
 static bool s_ww_ok;
 static atomic_int s_battery = 255;
 static atomic_bool s_charging;
@@ -554,10 +559,13 @@ static void audio_task(void *arg) {
             atomic_store_explicit(&s_ring_w, w + FRAME_SAMPLES, memory_order_release);
         }
         int frame_peak = 0;
+        int64_t frame_sumsq = 0;
         for (int i = 0; i < FRAME_SAMPLES; i++) {
             const int a = pcm[i] < 0 ? -pcm[i] : pcm[i];
             if (a > frame_peak) frame_peak = a;
+            frame_sumsq += (int32_t)pcm[i] * (int32_t)pcm[i];
         }
+        const int frame_rms = (int)sqrtf((float)frame_sumsq / (float)FRAME_SAMPLES);
         // 48 kHz -> 16 kHz for the wake-word front end (average of 3 samples).
         for (int i = 0; i < FRAME_SAMPLES / 3; i++) {
             pcm16[i] = (int16_t)(((int32_t)pcm[3 * i] + pcm[3 * i + 1] + pcm[3 * i + 2]) / 3);
@@ -619,8 +627,11 @@ static void audio_task(void *arg) {
         }
         wake_peak = (wake_peak * 127) >> 7;
         // Rolling 800 ms activity window (10 ms frames): a table knock / handling
-        // transient is short, while "hey rick" sustains speech-level energy.
-        const bool frame_active = frame_peak >= WAKE_SPEECH_PEAK;
+        // transient is short and impulse-shaped (high peak, low RMS and high crest factor),
+        // while "hey rick" sustains speech-level energy. Impulse frames do not count.
+        const bool frame_active = frame_peak >= WAKE_SPEECH_PEAK &&
+                                  frame_rms >= WAKE_SPEECH_RMS &&
+                                  frame_peak <= WAKE_TAP_CREST * frame_rms;
         ww_active_count -= ww_active_ring[ww_active_wr];
         ww_active_ring[ww_active_wr] = frame_active ? 1 : 0;
         ww_active_count += frame_active ? 1 : 0;
@@ -709,51 +720,69 @@ static void audio_task(void *arg) {
             }
         }
 
-        // Submit/Cancel: LCD PLUS button, or on ePaper a short BOOT tap. While recording,
-        // cancel (Mac taps Escape and ends Wispr Flow's recording); otherwise ask the Mac
-        // to tap Enter (submit). Both use authenticated packets.
+        // Submit/Cancel: LCD PLUS button; on ePaper BOOT tap = submit during a wake session,
+        // Enter while idle, and PWR tap = cancel while recording. Cancel taps Escape and ends
+        // Wispr Flow's recording; Enter asks the Mac to tap Return. Submit ends the wake stream
+        // without Escape so the receiver drains audio, releases Fn, and Wispr pastes normally.
         const bool recording = gesture.state != G_IDLE || wake_active;
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
-        const bool enter_event = tap_event;
-        if (tap_event) ESP_LOGI(TAG, "BOOT tap: %s", recording ? "cancel" : "enter");
+        const bool pwr_cancel = atomic_exchange(&s_cancel_request, false);
+        const bool boot_submit = tap_event && wake_active;
+        const bool cancel_event = (pwr_cancel && recording) || (tap_event && recording && !wake_active);
+        const bool enter_event = tap_event && !recording;
+        if (tap_event) {
+            ESP_LOGI(TAG, "BOOT tap: %s", wake_active ? "submit" : (recording ? "cancel" : "enter"));
+        }
+        if (pwr_cancel) ESP_LOGI(TAG, "PWR tap: %s", recording ? "cancel" : "ignored");
+        if (boot_submit) {
+            wake_active = false;
+            wake_speech = false;
+            wake_cooldown_until_us = now + 1 * 1000 * 1000LL;
+            ww_reset();
+            ww_streaming = false;
+            ESP_LOGI(TAG, "wake session end (BOOT submit)");
+        }
 #else
         const bool enter_down = gpio_get_level(PIN_BTN_ENTER) == 0;
         const bool enter_event = enter_down && !enter_prev;
         enter_prev = enter_down;
+        const bool cancel_event = enter_event && recording;
+        const bool boot_submit = false;
+        (void)boot_submit;
 #endif
-        if (enter_event) {
-            if (recording) {
-                if (have_peer && session_valid) {
-                    uint8_t cpkt[CANCEL_PACKET_LEN];
-                    pkt_hdr_t *ch = (pkt_hdr_t *)cpkt;
-                    hdr_fill(ch, PKT_CANCEL, 0, cancel_seq);
-                    uint8_t civ[12];
-                    gcm_iv(civ, 'A', 'X', cancel_seq);
-                    uint8_t dummy = 0;
-                    xSemaphoreTake(s_gcm_lock, portMAX_DELAY);
-                    const int crc = mbedtls_gcm_crypt_and_tag(&s_gcm_audio, MBEDTLS_GCM_ENCRYPT, 0, civ, sizeof(civ),
-                                                              cpkt, sizeof(pkt_hdr_t), &dummy, &dummy, GCM_TAG_LEN,
-                                                              cpkt + sizeof(pkt_hdr_t));
-                    xSemaphoreGive(s_gcm_lock);
-                    if (crc == 0 && sendto(s_sock, cpkt, sizeof(cpkt), 0, (struct sockaddr *)&dst, sizeof(dst)) >= 0) {
-                        ESP_LOGI(TAG, "cancel sent");
-                        cancel_seq++;
-                    } else {
-                        ESP_LOGW(TAG, "cancel send failed");
-                    }
+        if (cancel_event) {
+            if (have_peer && session_valid) {
+                uint8_t cpkt[CANCEL_PACKET_LEN];
+                pkt_hdr_t *ch = (pkt_hdr_t *)cpkt;
+                hdr_fill(ch, PKT_CANCEL, 0, cancel_seq);
+                uint8_t civ[12];
+                gcm_iv(civ, 'A', 'X', cancel_seq);
+                uint8_t dummy = 0;
+                xSemaphoreTake(s_gcm_lock, portMAX_DELAY);
+                const int crc = mbedtls_gcm_crypt_and_tag(&s_gcm_audio, MBEDTLS_GCM_ENCRYPT, 0, civ, sizeof(civ),
+                                                          cpkt, sizeof(pkt_hdr_t), &dummy, &dummy, GCM_TAG_LEN,
+                                                          cpkt + sizeof(pkt_hdr_t));
+                xSemaphoreGive(s_gcm_lock);
+                if (crc == 0 && sendto(s_sock, cpkt, sizeof(cpkt), 0, (struct sockaddr *)&dst, sizeof(dst)) >= 0) {
+                    ESP_LOGI(TAG, "cancel sent");
+                    cancel_seq++;
                 } else {
-                    ESP_LOGI(TAG, "cancel ignored: no session");
+                    ESP_LOGW(TAG, "cancel send failed");
                 }
-                if (wake_active) {
-                    wake_active = false;
-                    wake_speech = false;
-                    wake_cooldown_until_us = now + 1 * 1000 * 1000LL;
-                    ww_reset();
-                    ww_streaming = false;
-                }
-                gesture.state = G_CANCEL;  // stop streaming immediately; wait out a held button
-                ESP_LOGI(TAG, "recording canceled");
-            } else if (have_peer && session_valid) {
+            } else {
+                ESP_LOGI(TAG, "cancel ignored: no session");
+            }
+            if (wake_active) {
+                wake_active = false;
+                wake_speech = false;
+                wake_cooldown_until_us = now + 1 * 1000 * 1000LL;
+                ww_reset();
+                ww_streaming = false;
+            }
+            gesture.state = G_CANCEL;  // stop streaming immediately; wait out a held button
+            ESP_LOGI(TAG, "recording canceled");
+        } else if (enter_event) {
+            if (have_peer && session_valid) {
                 uint8_t epkt[ENTER_PACKET_LEN];
                 pkt_hdr_t *eh = (pkt_hdr_t *)epkt;
                 hdr_fill(eh, PKT_ENTER, 0, enter_seq);
@@ -1432,8 +1461,13 @@ static void power_button_poll(pwr_btn_ctx_t *c, int64_t now, bool talking) {
         c->combo_latched = false;
     }
     if (!pwr && c->pwr_prev) {
-        if (c->pwr_armed && !c->pwr_combo && now - c->pwr_started < 600 * 1000LL && !talking) {
-            wake_toggle("pwr");
+        if (c->pwr_armed && !c->pwr_combo && now - c->pwr_started < 600 * 1000LL) {
+#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
+            if (talking) atomic_store(&s_cancel_request, true);
+            else wake_toggle("pwr");
+#else
+            if (!talking) wake_toggle("pwr");
+#endif
         }
         c->pwr_armed = true;
     }
@@ -2283,21 +2317,32 @@ static void epaper_ui_task(void *arg) {
         const char *state = talking ? (hf ? "HANDS-FREE" : "MIC OPEN") : (ptt ? "PTT" : "STANDBY");
         epaper_text(10, 40, state, 2, true);
 
-        epaper_rect(10, 68, 190, 122, true);
+        epaper_rect(10, 68, 190, 112, true);
         int16_t scope[256];
         const uint32_t w = atomic_load_explicit(&s_ring_w, memory_order_acquire);
         for (int i = 0; i < 256; i++) {
             scope[i] = s_ring[(w - 256 + i) & (SCOPE_SAMPLES * 2 - 1)];
         }
-        epaper_wave(scope, 256, 13, 72, 174, 46, true);
+        epaper_wave(scope, 256, 13, 72, 174, 36, true);
 
-        epaper_text(10, 132, wake_on ? "WAKE ON" : "WAKE OFF", 2, true);
-        epaper_text_right(190, 132, linked ? "LINKED" : "NO MAC", 2, true);
-        epaper_text(10, 154, linked ? "MAC READY" : "PAIR OVER USB", 2, true);
+        epaper_text(10, 121, wake_on ? "WAKE ON" : "WAKE OFF", 2, true);
+        epaper_text_right(190, 121, linked ? "LINKED" : "NO MAC", 2, true);
+        epaper_text(10, 140, linked ? "MAC READY" : "PAIR OVER USB", 2, true);
 
-        epaper_fill_rect(8, 175, 192, 176, true);
-        epaper_text(8, 179, "BOOT HOLD PTT TAP ENTER", 1, true);
-        epaper_text(8, 188, "PWR TAP WAKE BOTH 3S OFF", 1, true);
+        epaper_fill_rect(8, 160, 192, 161, true);
+        if (talking && hf) {
+            epaper_text(8, 164, "BOOT TAP SUBMIT", 1, true);
+            epaper_text(8, 174, "PWR TAP CANCEL", 1, true);
+            epaper_text(8, 184, "HOLD BOTH 3S OFF", 1, true);
+        } else if (talking) {
+            epaper_text(8, 164, "RELEASE BOOT SEND", 1, true);
+            epaper_text(8, 174, "PWR TAP CANCEL", 1, true);
+            epaper_text(8, 184, "HOLD BOTH 3S OFF", 1, true);
+        } else {
+            epaper_text(8, 164, "BOOT HOLD TALK TAP ENTER", 1, true);
+            epaper_text(8, 174, "PWR TAP WAKE BOTH 3S OFF", 1, true);
+            epaper_text(8, 184, wake_on ? "SAY HEY RICK TO DICTATE" : "WAKE OFF - PWR TO ENABLE", 1, true);
+        }
 
         const bool full = (refresh_count == 0) || (refresh_count % 20 == 0);
         epaper_present(full);
