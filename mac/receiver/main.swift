@@ -329,6 +329,7 @@ final class Receiver: @unchecked Sendable {
     private var lastAckSeq: UInt32?
     private var lastAudioSeq: UInt32?
     private var rejectedPackets = 0
+    private var replayDrops = 0
     private var talkPackets = 0
     private var talkLost = 0
     private var talkStarted = Date()
@@ -396,6 +397,10 @@ final class Receiver: @unchecked Sendable {
         if rejectedPackets > 0 {
             log("rejected \(rejectedPackets) unauthenticated/invalid packet(s)")
             rejectedPackets = 0
+        }
+        if replayDrops > 0 {
+            log("dropped \(replayDrops) replayed/out-of-order audio packet(s)")
+            replayDrops = 0
         }
         // Re-resolve espmic.local if the device went quiet (reboot, new DHCP lease).
         if connection == nil || (now.timeIntervalSince(lastHeard) > 5 && now.timeIntervalSince(connectionStarted) > 5) {
@@ -498,7 +503,17 @@ final class Receiver: @unchecked Sendable {
             sessionKey = key
             deviceNonce = dn
             lastAckSeq = seq
-            if firstSession { log("session authenticated") }
+            if firstSession {
+                log("session authenticated")
+                // New device boot/session: its audio sequence restarts at 0, and an old
+                // talk belongs to the previous session.
+                lastAudioSeq = nil
+                if talkActive || dictationKey.isActive {
+                    dictationKey.endNow()
+                    talkActive = false
+                }
+                jitter.reset()
+            }
             noteHeard()
             let status = "battery \(battery == 255 ? "?" : "\(battery)%")\(flags & flagCharging != 0 ? " (charging)" : "")"
             if status != lastStatus {
@@ -520,9 +535,12 @@ final class Receiver: @unchecked Sendable {
                 rejectedPackets += 1
                 return
             }
-            // Replay protection: strictly increasing sequence, never reset mid-session.
+            // Replay protection: strictly increasing sequence within a session.
             if let last = lastAudioSeq {
-                guard seqNewer(seq, than: last) else { return }
+                guard seqNewer(seq, than: last) else {
+                    replayDrops += 1
+                    return
+                }
                 talkLost += Int(seq &- last) - 1
             }
             lastAudioSeq = seq
