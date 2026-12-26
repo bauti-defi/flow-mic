@@ -1112,6 +1112,161 @@ final class Receiver: @unchecked Sendable {
         stream.reset()
     }
 
+    private func handleAck(data: Data, base: Int, header: Data, flags: UInt8,
+                           battery: UInt8, seq: UInt32) {
+        guard data.count == ackPacketSize else {
+            rejectedPackets += 1
+            return
+        }
+        let echoedNonce = Data(data[(base + 12)..<(base + 28)])
+        guard constantTimeEqual(echoedNonce, clientNonce) else {
+            rejectedPackets += 1
+            return
+        }
+        let dn = Data(data[(base + 28)..<(base + 44)])
+        let devEphPub = Data(data[(base + 44)..<(base + 109)])
+        let devPub = Data(data[(base + 109)..<(base + 174)])
+        let sigField = Data(data[(base + 174)..<(base + 246)])
+        let tag = Data(data[(base + 246)..<(base + 262)])
+        guard !retiredDeviceNonces.contains(dn) else {
+            rejectedPackets += 1
+            return
+        }
+        guard let key = sessionKey(forDeviceNonce: dn, devEphPub: devEphPub) else {
+            rejectedPackets += 1
+            return
+        }
+        let aad = Data(data[base..<(base + ackAADSize)])
+        guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "C"), seq)),
+              let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
+              (try? AES.GCM.open(box, using: key, authenticating: aad)) != nil else {
+            rejectedPackets += 1
+            return
+        }
+        guard devPub.count == pubKeySize, devPub.first == 0x04,
+              let devKey = try? P256.Signing.PublicKey(x963Representation: devPub),
+              let sig = decodeSignatureField(sigField) else {
+            rejectedPackets += 1
+            return
+        }
+        var transcript = Data("FMICACK4".utf8)
+        transcript.append(header)
+        transcript.append(echoedNonce)
+        transcript.append(dn)
+        transcript.append(macEphPub)
+        transcript.append(devEphPub)
+        transcript.append(devPub)
+        transcript.append(hub.macPub)
+        guard devKey.isValidSignature(sig, for: transcript) else {
+            rejectedPackets += 1
+            return
+        }
+        // Pinning is established over trusted USB (scripts/pair-device.sh writes
+        // ~/.config/flowmic/device_pub or devices/<id>/device_pub); never TOFU over Wi-Fi.
+        guard constantTimeEqual(devPub, device.pub) else {
+            rejectedPackets += 1
+            if !unknownDeviceLogged {
+                log("rejected: unknown device \(fingerprint(devPub)) (pinned \(fingerprint(device.pub)))")
+                unknownDeviceLogged = true
+            }
+            return
+        }
+        // Duplicate ACK guard for the same device_nonce: strictly newer seq required.
+        if dn == deviceNonce, let last = lastAckSeq, !seqNewer(seq, than: last) { return }
+        let firstSession = sessionKey == nil || deviceNonce != dn
+        if let old = deviceNonce, old != dn {
+            retiredDeviceNonces.append(old)
+            if retiredDeviceNonces.count > 32 { retiredDeviceNonces.removeFirst() }
+        }
+        sessionKey = key
+        deviceNonce = dn
+        lastAckSeq = seq
+        if firstSession {
+            log("session authenticated [\(device.label)]")
+            // New device boot/session: its audio sequence restarts at 0, and an old
+            // talk belongs to the previous session.
+            lastAudioSeq = nil
+            lastEnterSeq = nil
+            lastCancelSeq = nil
+            hub.sessionRebooted(self)
+            stream.reset()
+        }
+        noteHeard()
+        let status = "battery \(battery == 255 ? "?" : "\(battery)%")\(flags & flagCharging != 0 ? " (charging)" : "")"
+        if status != lastStatus {
+            log("[\(device.label)] \(status)")
+            lastStatus = status
+        }
+    }
+
+    private func handleAudio(data: Data, base: Int, header: Data, flags: UInt8, seq: UInt32) {
+        guard data.count == audioPacketSize, let key = sessionKey else {
+            rejectedPackets += 1
+            return
+        }
+        let plainStart = base + 12
+        let plainEnd = plainStart + audioPlainSize
+        let ciphertext = Data(data[plainStart..<plainEnd])
+        let tag = Data(data[plainEnd..<(plainEnd + 16)])
+        guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "U"), seq)),
+              let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag),
+              let plain = try? AES.GCM.open(box, using: key, authenticating: header) else {
+            rejectedPackets += 1
+            return
+        }
+        // Replay protection: strictly increasing sequence within a session.
+        if let last = lastAudioSeq {
+            guard seqNewer(seq, than: last) else {
+                replayDrops += 1
+                return
+            }
+            talkLost += Int(seq &- last) - 1
+        }
+        lastAudioSeq = seq
+        noteHeard()
+        let now = Date()
+
+        if flags & flagStart != 0 {
+            if talkActive {
+                log("talk restart without end")
+                hub.talkRestart(session: self)
+            }
+            stream.reset()
+            talkPackets = 0
+            talkLost = 0
+            talkStarted = now
+            talkPeak = 0
+            talkActive = true
+            if hub.allowStart(at: now) {
+                talkRejected = false
+                hub.talkAccepted(session: self, at: now)
+            } else {
+                talkRejected = true
+                log("talk rate limited (\(hub.startLimit)/min): ignoring start [\(device.label)]")
+            }
+        }
+        let accepted = talkActive && !talkRejected
+        if accepted {
+            lastAudio = now
+            if flags & flagHandsFree != 0 && flags & flagEnd == 0 {
+                hub.noteHandsFree(session: self, at: now)
+            }
+            talkPackets += 1
+            plain.withUnsafeBytes { raw in
+                for i in stride(from: 0, to: raw.count - 1, by: 2) {
+                    let s = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i, as: Int16.self))
+                    talkPeak = max(talkPeak, s == .min ? .max : abs(s))
+                }
+                stream.push(raw)
+            }
+        }
+        if flags & flagEnd != 0 {
+            if talkActive { hub.talkEnded(session: self, at: now) }
+            talkActive = false
+            talkRejected = false
+        }
+    }
+
     /// Authenticate and replay-check an empty-payload Enter/Cancel packet; returns its sequence.
     private func acceptControl(data: Data, base: Int, header: Data, seq: UInt32,
                                iv1: UInt8, last: UInt32?) -> UInt32? {
@@ -1259,155 +1414,9 @@ final class Receiver: @unchecked Sendable {
 
         switch type {
         case .ack:
-            guard data.count == ackPacketSize else {
-                rejectedPackets += 1
-                return
-            }
-            let echoedNonce = Data(data[(base + 12)..<(base + 28)])
-            guard constantTimeEqual(echoedNonce, clientNonce) else {
-                rejectedPackets += 1
-                return
-            }
-            let dn = Data(data[(base + 28)..<(base + 44)])
-            let devEphPub = Data(data[(base + 44)..<(base + 109)])
-            let devPub = Data(data[(base + 109)..<(base + 174)])
-            let sigField = Data(data[(base + 174)..<(base + 246)])
-            let tag = Data(data[(base + 246)..<(base + 262)])
-            guard !retiredDeviceNonces.contains(dn) else {
-                rejectedPackets += 1
-                return
-            }
-            guard let key = sessionKey(forDeviceNonce: dn, devEphPub: devEphPub) else {
-                rejectedPackets += 1
-                return
-            }
-            let aad = Data(data[base..<(base + ackAADSize)])
-            guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "C"), seq)),
-                  let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: Data(), tag: tag),
-                  (try? AES.GCM.open(box, using: key, authenticating: aad)) != nil else {
-                rejectedPackets += 1
-                return
-            }
-            guard devPub.count == pubKeySize, devPub.first == 0x04,
-                  let devKey = try? P256.Signing.PublicKey(x963Representation: devPub),
-                  let sig = decodeSignatureField(sigField) else {
-                rejectedPackets += 1
-                return
-            }
-            var transcript = Data("FMICACK4".utf8)
-            transcript.append(header)
-            transcript.append(echoedNonce)
-            transcript.append(dn)
-            transcript.append(macEphPub)
-            transcript.append(devEphPub)
-            transcript.append(devPub)
-            transcript.append(hub.macPub)
-            guard devKey.isValidSignature(sig, for: transcript) else {
-                rejectedPackets += 1
-                return
-            }
-            // Pinning is established over trusted USB (scripts/pair-device.sh writes
-            // ~/.config/flowmic/device_pub or devices/<id>/device_pub); never TOFU over Wi-Fi.
-            guard constantTimeEqual(devPub, device.pub) else {
-                rejectedPackets += 1
-                if !unknownDeviceLogged {
-                    log("rejected: unknown device \(fingerprint(devPub)) (pinned \(fingerprint(device.pub)))")
-                    unknownDeviceLogged = true
-                }
-                return
-            }
-            // Duplicate ACK guard for the same device_nonce: strictly newer seq required.
-            if dn == deviceNonce, let last = lastAckSeq, !seqNewer(seq, than: last) { return }
-            let firstSession = sessionKey == nil || deviceNonce != dn
-            if let old = deviceNonce, old != dn {
-                retiredDeviceNonces.append(old)
-                if retiredDeviceNonces.count > 32 { retiredDeviceNonces.removeFirst() }
-            }
-            sessionKey = key
-            deviceNonce = dn
-            lastAckSeq = seq
-            if firstSession {
-                log("session authenticated [\(device.label)]")
-                // New device boot/session: its audio sequence restarts at 0, and an old
-                // talk belongs to the previous session.
-                lastAudioSeq = nil
-                lastEnterSeq = nil
-                lastCancelSeq = nil
-                hub.sessionRebooted(self)
-                stream.reset()
-            }
-            noteHeard()
-            let status = "battery \(battery == 255 ? "?" : "\(battery)%")\(flags & flagCharging != 0 ? " (charging)" : "")"
-            if status != lastStatus {
-                log("[\(device.label)] \(status)")
-                lastStatus = status
-            }
+            handleAck(data: data, base: base, header: header, flags: flags, battery: battery, seq: seq)
         case .audio:
-            guard data.count == audioPacketSize, let key = sessionKey else {
-                rejectedPackets += 1
-                return
-            }
-            let plainStart = base + 12
-            let plainEnd = plainStart + audioPlainSize
-            let ciphertext = Data(data[plainStart..<plainEnd])
-            let tag = Data(data[plainEnd..<(plainEnd + 16)])
-            guard let nonce = try? AES.GCM.Nonce(data: gcmIV(UInt8(ascii: "A"), UInt8(ascii: "U"), seq)),
-                  let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag),
-                  let plain = try? AES.GCM.open(box, using: key, authenticating: header) else {
-                rejectedPackets += 1
-                return
-            }
-            // Replay protection: strictly increasing sequence within a session.
-            if let last = lastAudioSeq {
-                guard seqNewer(seq, than: last) else {
-                    replayDrops += 1
-                    return
-                }
-                talkLost += Int(seq &- last) - 1
-            }
-            lastAudioSeq = seq
-            noteHeard()
-            let now = Date()
-
-            if flags & flagStart != 0 {
-                if talkActive {
-                    log("talk restart without end")
-                    hub.talkRestart(session: self)
-                }
-                stream.reset()
-                talkPackets = 0
-                talkLost = 0
-                talkStarted = now
-                talkPeak = 0
-                talkActive = true
-                if hub.allowStart(at: now) {
-                    talkRejected = false
-                    hub.talkAccepted(session: self, at: now)
-                } else {
-                    talkRejected = true
-                    log("talk rate limited (\(hub.startLimit)/min): ignoring start [\(device.label)]")
-                }
-            }
-            let accepted = talkActive && !talkRejected
-            if accepted {
-                lastAudio = now
-                if flags & flagHandsFree != 0 && flags & flagEnd == 0 {
-                    hub.noteHandsFree(session: self, at: now)
-                }
-                talkPackets += 1
-                plain.withUnsafeBytes { raw in
-                    for i in stride(from: 0, to: raw.count - 1, by: 2) {
-                        let s = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i, as: Int16.self))
-                        talkPeak = max(talkPeak, s == .min ? .max : abs(s))
-                    }
-                    stream.push(raw)
-                }
-            }
-            if flags & flagEnd != 0 {
-                if talkActive { hub.talkEnded(session: self, at: now) }
-                talkActive = false
-                talkRejected = false
-            }
+            handleAudio(data: data, base: base, header: header, flags: flags, seq: seq)
         case .enter:
             if let accepted = acceptControl(data: data, base: base, header: header, seq: seq,
                                             iv1: UInt8(ascii: "E"), last: lastEnterSeq) {
