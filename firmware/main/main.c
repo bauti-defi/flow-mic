@@ -453,6 +453,7 @@ typedef struct {
     int64_t press_us, release_us, latched_us;
 } gesture_ctx_t;
 
+#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
 // Advances the button gesture machine by one 10 ms sample.
 static void gesture_step(gesture_ctx_t *g, bool pressed, int64_t now) {
     switch (g->state) {
@@ -464,13 +465,7 @@ static void gesture_step(gesture_ctx_t *g, bool pressed, int64_t now) {
         break;
     case G_GAP:
         if (pressed) {
-#ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
-            // BOOT taps are reserved for Enter/Cancel; PTT presses are already
-            // deliberate holds, so double-click hands-free latching is not used.
-            const bool was_click = false;
-#else
             const bool was_click = g->release_us - g->press_us < TAP_MAX_US;
-#endif
             g->state = was_click ? G_LATCH_ARM : G_HOLD;  // after a long hold: just a bounce
             if (was_click) g->latched_us = now;
         } else if (now - g->release_us >= CLICK_GAP_US) {
@@ -492,6 +487,7 @@ static void gesture_step(gesture_ctx_t *g, bool pressed, int64_t now) {
         break;
     }
 }
+#endif
 
 #ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
 static bool ptt_pressed(void) {
@@ -536,9 +532,12 @@ static void audio_task(void *arg) {
     int ww_active_wr = 0;
     int ww_active_count = 0;
     int64_t last_wake_reject_log_us = 0;
+    bool tap_pending = false;  // ePaper: first short BOOT tap waiting to see if a second follows
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
     bool talk_raw_prev = false;
+    bool second_tap_down = false;
     int64_t talk_raw_press_us = 0;
+    int64_t tap_release_us = 0;
 #else
     bool enter_prev = false;
 #endif
@@ -577,16 +576,60 @@ static void audio_task(void *arg) {
 #endif
         bool pressed;
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
-        // BOOT: short tap = Enter (idle) / Cancel (recording); hold >= 250 ms = PTT.
+        // BOOT: hold >=250 ms = PTT; short taps distinguish single (Enter/submit)
+        // from double-click (hands-free latch). A single idle tap waits CLICK_GAP_US
+        // so the second tap of a double-click can cancel the pending Enter.
         const bool raw_talk = gpio_get_level(PIN_BTN_TALK) == 0;
-        if (raw_talk && !talk_raw_prev) talk_raw_press_us = now;
-        if (!raw_talk && talk_raw_prev && now - talk_raw_press_us < EPAPER_PTT_HOLD_US) tap_event = true;
+        const bool press_edge = raw_talk && !talk_raw_prev;
+        const bool release_edge = !raw_talk && talk_raw_prev;
+        if (press_edge) {
+            talk_raw_press_us = now;
+            if (gesture.state == G_LATCHED) {
+                gesture.state = G_STOP;  // stop latched hands-free on release
+            } else if (tap_pending && gesture.state == G_IDLE && !wake_active) {
+                tap_pending = false;
+                second_tap_down = true;
+            }
+        }
+        if (raw_talk && gesture.state == G_IDLE && now - talk_raw_press_us >= EPAPER_PTT_HOLD_US) {
+            second_tap_down = false;
+            gesture.state = G_HOLD;
+            gesture.press_us = talk_raw_press_us;
+        }
+        if (release_edge) {
+            const int64_t held = now - talk_raw_press_us;
+            if (gesture.state == G_HOLD || gesture.state == G_STOP || gesture.state == G_CANCEL) {
+                gesture.state = G_IDLE;
+            } else if (held < EPAPER_PTT_HOLD_US) {
+                if (second_tap_down) {
+                    second_tap_down = false;
+                    gesture.state = G_LATCHED;
+                    gesture.latched_us = now;
+                    ESP_LOGI(TAG, "BOOT double-click: hands-free");
+                } else if (wake_active) {
+                    tap_event = true;  // submit the active wake session immediately
+                } else if (gesture.state == G_IDLE) {
+                    tap_pending = true;
+                    tap_release_us = now;
+                }
+            }
+            second_tap_down = false;
+        }
         talk_raw_prev = raw_talk;
-        pressed = raw_talk && now - talk_raw_press_us >= EPAPER_PTT_HOLD_US;
+        pressed = raw_talk;
+        if (tap_pending && !raw_talk && gesture.state == G_IDLE && !wake_active &&
+            now - tap_release_us >= CLICK_GAP_US) {
+            tap_pending = false;
+            tap_event = true;
+        }
+        if (gesture.state == G_LATCHED && now - gesture.latched_us > HANDSFREE_MAX_US) {
+            gesture.state = G_IDLE;
+        }
+        if (gesture.state == G_CANCEL && !raw_talk) gesture.state = G_IDLE;
 #else
         pressed = ptt_pressed();
-#endif
         gesture_step(&gesture, pressed, now);
+#endif
         struct sockaddr_in dst;
         const bool have_peer = peer_get(&dst, was_talking);
         if (!have_peer && !pressed) gesture.state = G_IDLE;  // nobody listening: don't latch
@@ -619,7 +662,7 @@ static void audio_task(void *arg) {
         // Quiet rooms skip the FFT/mel front end entirely; a 512 ms pre-roll is flushed
         // when audio becomes loud so the model still sees the full wake phrase.
         const bool wake_on = atomic_load(&s_wake_on);
-        const bool wake_eligible = wake_on && gesture.state == G_IDLE && !wake_active &&
+        const bool wake_eligible = wake_on && gesture.state == G_IDLE && !wake_active && !tap_pending &&
                                    now >= wake_cooldown_until_us && now >= WAKE_BOOT_GUARD_US;
         for (int i = 0; i < FRAME_SAMPLES / 3; i++) {
             ww_pre[ww_pre_w] = pcm16[i];
@@ -2332,6 +2375,10 @@ static void epaper_ui_task(void *arg) {
 
         const char *state = talking ? (hf ? "HANDS-FREE" : "MIC OPEN") : (ptt ? "PTT" : "STANDBY");
         epaper_text(10, 40, state, 2, true);
+        // Coarse recording blink, toggled by the 700 ms waveform tick.
+        if (talking && (((now / (700 * 1000LL)) & 1) != 0)) {
+            epaper_text_right(190, 40, "REC", 2, true);
+        }
 
         epaper_rect(10, 68, 190, 112, true);
         int16_t scope[256];

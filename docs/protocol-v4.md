@@ -113,6 +113,8 @@ AAD = header). Sent when Touch-LCD right PLUS is tapped (or ePaper BOOT is tappe
 **not** recording during an authenticated session; with no peer/session the device sends nothing.
 On ePaper, a BOOT tap during a wake session does not send ENTER: it ends the wake stream (AUDIO
 `FLAG_END`) so the receiver drains audio and releases Fn to paste; a short PWR tap sends CANCEL.
+An idle ePaper single BOOT tap is sent after `CLICK_GAP_US` (~250 ms) so a double-click can
+instead latch hands-free streaming until the next BOOT tap.
 Receiver requires a valid tag and strictly newer enter seq, then synthesizes a Return key tap
 (keycode 36). If a dictation session is still active, the Return is queued until Fn is released
 plus `FLOWMIC_ENTER_DELAY` (default 0.4 s). If any paired device has an active talk, ENTER is

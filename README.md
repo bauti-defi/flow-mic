@@ -288,15 +288,18 @@ sine and `--- HZ`.
 
 The 200×200 e-paper is a static status page with partial refreshes on state changes (full refresh
 every 20 updates to limit ghosting): `FLOW MIC` header with battery percent (`BAT --` when
-unknown), central state (`STANDBY`, `MIC OPEN`, `PTT`, `HANDS-FREE`), waveform while talking,
-`WAKE ON` / `WAKE OFF`, `LINKED` / `NO MAC`, and button hints. The board has no touch panel and
-no charger-status GPIO, so charging state is not shown. It uses the ES8311 mic codec and the
-same wake-word detector (8MB PSRAM).
+unknown), central state (`STANDBY`, `MIC OPEN`, `PTT`, `HANDS-FREE`), a coarse waveform snapshot
+and blinking `REC` while talking, `WAKE ON` / `WAKE OFF`, `LINKED` / `NO MAC`, and state-aware
+button instructions. E-paper refresh latency limits animation parity: it has no smooth CRT scope,
+VU meter, sound effects, or Yes Man face, but state changes and the 700 ms talking refresh are
+visible. The board has no touch panel and no charger-status GPIO, so charging state is not shown.
+It uses the ES8311 mic codec and the same wake-word detector (8MB PSRAM).
 
 | Action | Effect |
 |---|---|
 | Hold **BOOT** ≥250 ms | Push-to-talk: stream while held; release ends. A move that starts as a tap and stays down becomes PTT once it passes 250 ms |
-| Tap **BOOT** <250 ms while idle | Press Return (Enter/submit) on the Mac |
+| Tap **BOOT** <250 ms while idle | Press Return (Enter/submit) on the Mac (~250 ms delay so a double-click can be recognized) |
+| Double-click **BOOT** <250 ms each, within 250 ms gap | Hands-free: streams until the next BOOT tap, or the 10 min cap; the pending Enter is cancelled |
 | Tap **BOOT** <250 ms during a wake session | Submit: ends the wake stream without Escape; the receiver drains audio, releases Fn, and Wispr pastes normally |
 | Tap **BOOT** <250 ms while push-to-talk is held | Not a tap while held; a held press remains PTT until release |
 | Short-press **PWR** while idle | Toggle wake word `WAKE ON` / `WAKE OFF` (persisted in NVS) |
@@ -305,8 +308,9 @@ same wake-word detector (8MB PSRAM).
 | Press **PWR** | Power on |
 | Say **"hey rick"** (when `WAKE ON`) | Hands-free dictation that stops itself after ~1.5 s of silence (25 s max) |
 
-Double-click hands-free latching is disabled on the ePaper board (no touch panel); push-to-talk and
-the wake-word hands-free path remain available.
+Double-click hands-free latching works on ePaper too (feature parity with Touch-LCD), with a
+~250 ms hold-off on idle BOOT taps so single-tap Enter and double-click hands-free can be told
+apart. There is still no touch panel on ePaper.
 
 ## Wake word: "hey rick"
 
