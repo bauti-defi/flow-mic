@@ -7,7 +7,9 @@
 // initiates the flow, so the Mac's "block all incoming" firewall still
 // admits the replies.
 
+#include <math.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -92,18 +94,25 @@ typedef struct __attribute__((packed)) {
 
 // RGB565
 #define C_AMBER  0xFC00
-#define C_BLUE   0x001F
-#define C_GREEN  0x0320
-#define C_RED    0xF800
-#define C_DKRED  0x6000
-#define C_PURPLE 0x780F
-#define C_WHITE  0xFFFF
 #define C_BLACK  0x0000
+
+// ---- CRT scope UI ----
+#define SCOPE_SAMPLES 2048          // 43 ms of audio per frame
+#define WAVE_X0   16
+#define WAVE_W    208
+#define WAVE_YC   95                // scope centre line
+#define WAVE_HALF 56                // vertical half-range of the trace
+
+static int16_t s_ring[SCOPE_SAMPLES * 2];  // recent mono samples (audio task writes)
+static atomic_uint s_ring_w;
+static uint8_t *s_lum;      // current frame intensity (HUD + grid)
+static uint8_t *s_persist;  // phosphor trail of the waveform, decays every frame
+static uint16_t s_pal[64];  // green phosphor ramp, panel byte order
+static int16_t s_scope[SCOPE_SAMPLES];
 
 static atomic_bool s_wifi_up;
 static atomic_bool s_talking;
 static atomic_bool s_ptt;
-static atomic_int s_level;
 static atomic_int s_battery = 255;
 static atomic_bool s_charging;
 
@@ -319,14 +328,14 @@ static void audio_task(void *arg) {
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
-        int peak = 0;
         for (int i = 0; i < FRAME_SAMPLES; i++) {
-            const int32_t s = ((int32_t)in[2 * i] + in[2 * i + 1]) / 2;
-            out[i] = (int16_t)s;
-            const int a = abs(s);
-            if (a > peak) peak = a;
+            out[i] = (int16_t)(((int32_t)in[2 * i] + in[2 * i + 1]) / 2);
         }
-        atomic_store(&s_level, peak);
+        {
+            const uint32_t w = atomic_load_explicit(&s_ring_w, memory_order_relaxed);
+            for (int i = 0; i < FRAME_SAMPLES; i++) s_ring[(w + i) & (SCOPE_SAMPLES * 2 - 1)] = out[i];
+            atomic_store_explicit(&s_ring_w, w + FRAME_SAMPLES, memory_order_release);
+        }
 
         const bool pressed = ptt_pressed();
         gesture_step(&gesture, pressed, esp_timer_get_time());
@@ -470,12 +479,292 @@ static void power_off(void) {
     gpio_set_level(PIN_LCD_BL, 1);
 }
 
-typedef enum { UI_NONE, UI_WIFI, UI_SEARCH, UI_READY, UI_LIVE, UI_PTT_NO_PEER } ui_state_t;
+// ---------------------------------------------------------------- CRT scope UI
+// Monochrome green phosphor terminal. Each frame:
+//   1. decay the phosphor trail (s_persist)
+//   2. stamp the live waveform (or a faint idle sine) into it
+//   3. draw the HUD, grid, VU and readouts into s_lum
+//   4. scan out in 20-row bands through a green ramp with scanlines,
+//      vignette, barrel bow, analog noise and flicker
+
+#define UI_Y_HDR     6
+#define UI_SCOPE_T   20
+#define UI_SCOPE_B   162
+#define UI_LABEL_Y   24
+#define UI_GRID_L    16
+#define UI_GRID_R    224
+#define UI_GRID_T    35
+#define UI_GRID_B    156
+#define UI_Y_SEP1    16
+#define UI_VU_Y      170
+#define UI_VU_H      8
+#define UI_RD_LABEL_Y 187
+#define UI_RD_VALUE_Y 198
+#define UI_Y_SEP2    211
+#define UI_FOOT_Y    219
+
+static const char FONT_CHARS[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:/+%!?=<>#";
+static const uint8_t FONT_DATA[][5] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00},  // space
+    {0x7E, 0x11, 0x11, 0x11, 0x7E},  // A
+    {0x7F, 0x49, 0x49, 0x49, 0x36},  // B
+    {0x3E, 0x41, 0x41, 0x41, 0x22},  // C
+    {0x7F, 0x41, 0x41, 0x22, 0x1C},  // D
+    {0x7F, 0x49, 0x49, 0x49, 0x41},  // E
+    {0x7F, 0x09, 0x09, 0x09, 0x01},  // F
+    {0x3E, 0x41, 0x49, 0x49, 0x7A},  // G
+    {0x7F, 0x08, 0x08, 0x08, 0x7F},  // H
+    {0x00, 0x41, 0x7F, 0x41, 0x00},  // I
+    {0x20, 0x40, 0x41, 0x3F, 0x01},  // J
+    {0x7F, 0x08, 0x14, 0x22, 0x41},  // K
+    {0x7F, 0x40, 0x40, 0x40, 0x40},  // L
+    {0x7F, 0x02, 0x0C, 0x02, 0x7F},  // M
+    {0x7F, 0x04, 0x08, 0x10, 0x7F},  // N
+    {0x3E, 0x41, 0x41, 0x41, 0x3E},  // O
+    {0x7F, 0x09, 0x09, 0x09, 0x06},  // P
+    {0x3E, 0x41, 0x51, 0x21, 0x5E},  // Q
+    {0x7F, 0x09, 0x19, 0x29, 0x46},  // R
+    {0x46, 0x49, 0x49, 0x49, 0x31},  // S
+    {0x01, 0x01, 0x7F, 0x01, 0x01},  // T
+    {0x3F, 0x40, 0x40, 0x40, 0x3F},  // U
+    {0x1F, 0x20, 0x40, 0x20, 0x1F},  // V
+    {0x3F, 0x40, 0x38, 0x40, 0x3F},  // W
+    {0x63, 0x14, 0x08, 0x14, 0x63},  // X
+    {0x07, 0x08, 0x70, 0x08, 0x07},  // Y
+    {0x61, 0x51, 0x49, 0x45, 0x43},  // Z
+    {0x3E, 0x51, 0x49, 0x45, 0x3E},  // 0
+    {0x00, 0x42, 0x7F, 0x40, 0x00},  // 1
+    {0x42, 0x61, 0x51, 0x49, 0x46},  // 2
+    {0x21, 0x41, 0x45, 0x4B, 0x31},  // 3
+    {0x18, 0x14, 0x12, 0x7F, 0x10},  // 4
+    {0x27, 0x45, 0x45, 0x45, 0x39},  // 5
+    {0x3C, 0x4A, 0x49, 0x49, 0x30},  // 6
+    {0x01, 0x71, 0x09, 0x05, 0x03},  // 7
+    {0x36, 0x49, 0x49, 0x49, 0x36},  // 8
+    {0x06, 0x49, 0x49, 0x29, 0x1E},  // 9
+    {0x00, 0x60, 0x60, 0x00, 0x00},  // .
+    {0x08, 0x08, 0x08, 0x08, 0x08},  // -
+    {0x00, 0x36, 0x36, 0x00, 0x00},  // :
+    {0x20, 0x10, 0x08, 0x04, 0x02},  // /
+    {0x08, 0x08, 0x3E, 0x08, 0x08},  // +
+    {0x23, 0x13, 0x08, 0x64, 0x62},  // %
+    {0x00, 0x00, 0x5F, 0x00, 0x00},  // !
+    {0x02, 0x01, 0x51, 0x09, 0x06},  // ?
+    {0x14, 0x14, 0x14, 0x14, 0x14},  // =
+    {0x08, 0x14, 0x22, 0x41, 0x00},  // <
+    {0x41, 0x22, 0x14, 0x08, 0x00},  // >
+    {0x14, 0x7F, 0x14, 0x7F, 0x14},  // #
+};
+_Static_assert(sizeof(FONT_DATA) / sizeof(FONT_DATA[0]) == sizeof(FONT_CHARS) - 1, "font table size");
+
+static inline void lum_max(int x, int y, uint8_t v) {
+    if ((unsigned)x < LCD_W && (unsigned)y < LCD_H) {
+        uint8_t *p = s_lum + y * LCD_W + x;
+        if (v > *p) *p = v;
+    }
+}
+
+static void ui_hline(int y, int x0, int x1, uint8_t v) {
+    for (int x = x0; x <= x1; x++) lum_max(x, y, v);
+}
+
+static void ui_vline(int x, int y0, int y1, uint8_t v) {
+    for (int y = y0; y <= y1; y++) lum_max(x, y, v);
+}
+
+static void ui_frame(int x0, int y0, int x1, int y1, uint8_t v) {
+    ui_hline(y0, x0, x1, v);
+    ui_hline(y1, x0, x1, v);
+    ui_vline(x0, y0, y1, v);
+    ui_vline(x1, y0, y1, v);
+}
+
+static int ui_text_w(const char *s) {
+    const int n = (int)strlen(s);
+    return n > 0 ? n * 6 - 1 : 0;
+}
+
+static void ui_text(int x, int y, const char *s, uint8_t v) {
+    for (; *s; s++) {
+        const char *p = strchr(FONT_CHARS, *s);
+        const uint8_t *g = FONT_DATA[p ? (size_t)(p - FONT_CHARS) : 0];
+        for (int col = 0; col < 5; col++) {
+            for (int row = 0; row < 7; row++) {
+                if (g[col] & (1 << row)) lum_max(x + col, y + row, v);
+            }
+        }
+        x += 6;
+    }
+}
+
+static void ui_text_right(int xr, int y, const char *s, uint8_t v) {
+    ui_text(xr - ui_text_w(s), y, s, v);
+}
+
+static inline void persist_max(int x, int y, uint8_t v) {
+    if ((unsigned)x < LCD_W && y >= WAVE_YC - WAVE_HALF && y <= WAVE_YC + WAVE_HALF) {
+        uint8_t *p = s_persist + y * LCD_W + x;
+        if (v > *p) *p = v;
+    }
+}
+
+static const char *ui_status(void) {
+    struct sockaddr_in dummy;
+    if (atomic_load(&s_talking)) return "TX ACTIVE";
+    if (atomic_load(&s_ptt)) return "NO CARRIER";
+    if (!atomic_load(&s_wifi_up)) return "LINK DOWN";
+    if (!peer_get(&dummy, false)) return "AWAITING HOST";
+    return "SYSTEM NOMINAL";
+}
+
+static void ui_grid(void) {
+    ui_frame(UI_GRID_L, UI_GRID_T, UI_GRID_R, UI_GRID_B, 30);
+    static const uint8_t vx[] = {42, 68, 94, 120, 146, 172, 198};
+    for (unsigned i = 0; i < sizeof(vx); i++) {
+        ui_vline(vx[i], UI_GRID_T + 1, UI_GRID_B - 1, 20);
+        ui_vline(vx[i], WAVE_YC - 4, WAVE_YC + 4, 80);  // tick at the centreline
+    }
+    static const uint8_t hy[] = {48, 62, 75, 115, 129, 142};
+    for (unsigned i = 0; i < sizeof(hy); i++) ui_hline(hy[i], UI_GRID_L + 1, UI_GRID_R - 1, 20);
+    ui_hline(WAVE_YC, UI_GRID_L + 1, UI_GRID_R - 1, 50);
+    for (int x = UI_GRID_L + 3; x < UI_GRID_R - 3; x += 10) ui_hline(WAVE_YC, x, x + 4, 95);
+}
+
+static void ui_vu(int segs) {
+    for (int i = 0; i < 24; i++) {
+        const int x = 13 + i * 9;
+        const uint8_t v = i < segs ? 210 : 36;
+        for (int yy = UI_VU_Y; yy < UI_VU_Y + UI_VU_H; yy++) {
+            for (int xx = x; xx < x + 7; xx++) lum_max(xx, yy, v);
+        }
+    }
+}
+
+static void ui_wave(const int16_t *buf, int n, int peak, float *env) {
+    float e = *env;
+    if ((float)peak > e) e = (float)peak;
+    else e *= 0.985f;
+    if (e < 250.0f) e = 250.0f;
+    *env = e;
+    const float scale = (float)WAVE_HALF * 0.92f / e;
+    for (int x = 0; x < WAVE_W; x++) {
+        const int i0 = x * n / WAVE_W;
+        int i1 = (x + 1) * n / WAVE_W;
+        if (i1 <= i0) i1 = i0 + 1;
+        int mn = 32767, mx = -32768;
+        for (int i = i0; i < i1; i++) {
+            const int v = buf[i];
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        int y0 = WAVE_YC - (int)(mx * scale);
+        int y1 = WAVE_YC - (int)(mn * scale);
+        if (y0 > y1) { const int t = y0; y0 = y1; y1 = t; }
+        if (y0 < WAVE_YC - WAVE_HALF) y0 = WAVE_YC - WAVE_HALF;
+        if (y1 > WAVE_YC + WAVE_HALF) y1 = WAVE_YC + WAVE_HALF;
+        const int xa = WAVE_X0 + x;
+        for (int y = y0; y <= y1; y++) {
+            persist_max(xa, y, 245);
+            persist_max(xa, y - 1, 120);
+            persist_max(xa, y + 1, 120);
+            persist_max(xa, y - 2, 55);
+            persist_max(xa, y + 2, 55);
+            persist_max(xa - 1, y, 140);
+            persist_max(xa + 1, y, 140);
+        }
+    }
+}
+
+static void ui_idle_wave(float *phase) {
+    *phase += 0.14f;
+    for (int x = 0; x < WAVE_W; x++) {
+        const int y = WAVE_YC - (int)(10.0f * sinf(*phase + x * 0.078f));
+        const int xa = WAVE_X0 + x;
+        persist_max(xa, y, 150);
+        persist_max(xa, y - 1, 45);
+        persist_max(xa, y + 1, 45);
+        persist_max(xa - 1, y, 60);
+        persist_max(xa + 1, y, 60);
+    }
+}
+
+// Scans the intensity buffers out to the panel: barrel bow, noise, flicker,
+// vignette and scanlines, then a 64-step green phosphor ramp.
+static void crt_present(uint32_t frame) {
+    static int dx2[LCD_W];
+    static bool dx2_ready = false;
+    if (!dx2_ready) {
+        for (int x = 0; x < LCD_W; x++) dx2[x] = (x - LCD_W / 2) * (x - LCD_W / 2);
+        dx2_ready = true;
+    }
+    uint32_t rng = frame * 2654435761u + 0x9E3779B9u;
+    if (!rng) rng = 1;
+    int flick = 246 + (int)((rng >> 8) % 10);  // 0.96..1.0, subtle uneven flicker
+    if (((rng >> 16) & 0x3F) == 0) flick = 224;
+
+    for (int yb = 0; yb < LCD_H; yb += BAND_H) {
+        const int h = (LCD_H - yb) < BAND_H ? (LCD_H - yb) : BAND_H;
+        xSemaphoreTake(s_lcd_done, portMAX_DELAY);
+        for (int yy = 0; yy < h; yy++) {
+            const int y = yb + yy;
+            const int d = y - LCD_H / 2;
+            const int shift = (d * d) / 2700;        // subtle barrel bow, up to 5 px
+            const int dy2 = d * d;
+            const int scan = (y & 1) ? 158 : 256;    // horizontal scanlines
+            uint16_t *row = s_band + yy * LCD_W;
+            for (int x = 0; x < LCD_W; x++) {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                const int xs = x + shift;
+                int v = 0;
+                if ((unsigned)xs < LCD_W) {
+                    const int i = y * LCD_W + xs;
+                    const int l = s_lum[i] > s_persist[i] ? s_lum[i] : s_persist[i];
+                    const int n = (int)((rng >> 12) & 7) - 3;
+                    v = l ? l + n : (n > 1 ? n - 1 : 0);
+                } else {
+                    v = (int)((rng >> 14) & 1);      // faint noise in the dark edge
+                }
+                if (v < 0) v = 0;
+                else if (v > 255) v = 255;
+                int vig = 256 - (((dx2[x] + dy2) * 210) >> 15);
+                if (vig < 48) vig = 48;
+                v = v * flick >> 8;
+                v = v * vig >> 8;
+                v = v * scan >> 8;
+                row[x] = s_pal[v >> 2];
+            }
+        }
+        const esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, yb, LCD_W, yb + h, s_band);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "draw_bitmap: %s", esp_err_to_name(err));
+            xSemaphoreGive(s_lcd_done);
+        }
+    }
+}
 
 static void ui_task(void *arg) {
-    ui_state_t shown = UI_NONE;
+    (void)arg;
+    s_lum = heap_caps_malloc(LCD_W * LCD_H, MALLOC_CAP_8BIT);
+    s_persist = heap_caps_calloc(LCD_W * LCD_H, 1, MALLOC_CAP_8BIT);
+    assert(s_lum && s_persist);
+    // Green phosphor ramp: #030B05 (background) -> #72FF85 (primary), gamma 1.55.
+    for (int i = 0; i < 64; i++) {
+        const float t = (float)i / 63.0f;
+        const float g = powf(t, 1.55f);
+        const int r = (int)(3 + (114 - 3) * g);
+        const int gg = (int)(11 + (255 - 11) * g);
+        const int b = (int)(5 + (133 - 5) * g);
+        const uint16_t c = (uint16_t)(((r >> 3) << 11) | ((gg >> 2) << 5) | (b >> 3));
+        s_pal[i] = (uint16_t)((c >> 8) | (c << 8));  // panel wants big-endian
+    }
+
     bool pwr_armed = false;  // ignore the press that powered the board on
     int64_t pwr_down_since = 0;
+    float env = 300.0f, idle_phase = 0.0f;
+    uint32_t frame = 0;
+    int64_t fps_t0 = esp_timer_get_time();
+    uint32_t fps_frames = 0;
+
     for (;;) {
         const bool pwr = gpio_get_level(PIN_BTN_PWR) == 0;
         if (!pwr) {
@@ -487,33 +776,78 @@ static void ui_task(void *arg) {
             if (now - pwr_down_since > PWR_HOLD_OFF_US) {
                 power_off();
                 pwr_down_since = 0;
-                shown = UI_NONE;
             }
         }
 
-        struct sockaddr_in dummy;
-        ui_state_t st;
-        if (atomic_load(&s_talking)) st = UI_LIVE;
-        else if (atomic_load(&s_ptt)) st = UI_PTT_NO_PEER;
-        else if (!atomic_load(&s_wifi_up)) st = UI_WIFI;
-        else if (!peer_get(&dummy, false)) st = UI_SEARCH;
-        else st = UI_READY;
+        // Snapshot the latest audio and measure it.
+        const uint32_t w = atomic_load_explicit(&s_ring_w, memory_order_acquire);
+        for (int i = 0; i < SCOPE_SAMPLES; i++) s_scope[i] = s_ring[(w - SCOPE_SAMPLES + i) & (SCOPE_SAMPLES * 2 - 1)];
+        int peak = 0, crossings = 0, sign = 0;
+        for (int i = 0; i < SCOPE_SAMPLES; i++) {
+            const int v = s_scope[i], a = abs(v);
+            if (a > peak) peak = a;
+            if (sign <= 0 && v > 120) { sign = 1; crossings++; }
+            else if (sign >= 0 && v < -120) { sign = -1; crossings++; }
+        }
+        const int freq = (peak >= 160 && crossings >= 2) ? (crossings * (SAMPLE_RATE / 2) + SCOPE_SAMPLES / 2) / SCOPE_SAMPLES : 0;
+        float db = 20.0f * log10f((float)(peak > 1 ? peak : 1) / 32768.0f);
+        if (db < -90.0f) db = -90.0f;
+        const float amp = (float)peak / 32768.0f;
+        int segs = (int)((db + 54.0f) * 24.0f / 54.0f + 0.5f);
+        if (segs < 0) segs = 0;
+        if (segs > 24) segs = 24;
 
-        if (st != shown) {
-            static const uint16_t bg[] = {
-                [UI_WIFI] = C_AMBER, [UI_SEARCH] = C_BLUE, [UI_READY] = C_GREEN,
-                [UI_LIVE] = C_RED, [UI_PTT_NO_PEER] = C_PURPLE,
-            };
-            lcd_rect(0, 0, LCD_W, LCD_H, bg[st]);
-            shown = st;
+        // Phosphor persistence: decay the trail, then stamp the new trace.
+        for (int i = 0; i < LCD_W * LCD_H; i++) s_persist[i] = (uint8_t)((s_persist[i] * 178) >> 8);
+        if (peak >= 120) ui_wave(s_scope, SCOPE_SAMPLES, peak, &env);
+        else ui_idle_wave(&idle_phase);
+
+        // Static HUD layer.
+        memset(s_lum, 0, LCD_W * LCD_H);
+        ui_text(8, UI_Y_HDR, "SIGNAL INPUT", 200);
+        ui_text_right(232, UI_Y_HDR, ui_status(), 160);
+        ui_hline(UI_Y_SEP1, 8, 232, 60);
+        ui_frame(8, UI_SCOPE_T, 231, UI_SCOPE_B, 44);
+        ui_text(12, UI_LABEL_Y, "ACOUSTIC MONITOR", 120);
+        ui_text_right(228, UI_LABEL_Y, "GAIN 30DB", 120);
+        ui_grid();
+        ui_vu(segs);
+
+        char v1[24], v2[24], v3[24], batt[24];
+        if (freq > 0) snprintf(v1, sizeof v1, "%d HZ", freq);
+        else snprintf(v1, sizeof v1, "--- HZ");
+        snprintf(v2, sizeof v2, "%.2f", amp);
+        snprintf(v3, sizeof v3, "%.1f DB", db);
+        ui_text(12, UI_RD_LABEL_Y, "FREQUENCY", 110);
+        ui_text(92, UI_RD_LABEL_Y, "AMPLITUDE", 110);
+        ui_text(172, UI_RD_LABEL_Y, "LEVEL", 110);
+        ui_text(12, UI_RD_VALUE_Y, v1, 215);
+        ui_text(92, UI_RD_VALUE_Y, v2, 215);
+        ui_text(172, UI_RD_VALUE_Y, v3, 215);
+        ui_hline(UI_Y_SEP2, 8, 232, 45);
+
+        const uint32_t fno = frame++;
+        const bool talking = atomic_load(&s_talking);
+        const uint8_t ind = talking ? 240 : (((fno / 14) & 1) == 0 ? 170 : 28);
+        for (int yy = UI_FOOT_Y + 1; yy < UI_FOOT_Y + 6; yy++) {
+            for (int xx = 8; xx < 13; xx++) lum_max(xx, yy, ind);
         }
-        if (st == UI_LIVE) {
-            int w = atomic_load(&s_level) * 200 / 16384;
-            w = w > 200 ? 200 : w;
-            lcd_rect(20, 160, 20 + w, 190, C_WHITE);
-            if (w < 200) lcd_rect(20 + w, 160, 220, 190, C_DKRED);
+        ui_text(18, UI_FOOT_Y, "GAIN 30DB", 130);
+        const int b = atomic_load(&s_battery);
+        if (b == 255) snprintf(batt, sizeof batt, "BAT --%%");
+        else snprintf(batt, sizeof batt, "BAT %d%%%s", b, atomic_load(&s_charging) ? " CHG" : "");
+        ui_text_right(232, UI_FOOT_Y, batt, 140);
+
+        crt_present(fno);
+
+        ++fps_frames;
+        const int64_t now = esp_timer_get_time();
+        if (now - fps_t0 >= 5000 * 1000LL) {
+            ESP_LOGI(TAG, "ui: %u fps", (unsigned)(fps_frames * 1000000LL / (now - fps_t0)));
+            fps_t0 = now;
+            fps_frames = 0;
         }
-        vTaskDelay(pdMS_TO_TICKS(40));
+        vTaskDelay(1);  // yield; keeps IDLE fed
     }
 }
 
@@ -561,6 +895,6 @@ void app_main(void) {
 
     xTaskCreate(net_task, "net", 4096, NULL, 5, NULL);
     xTaskCreatePinnedToCore(audio_task, "audio", 6144, NULL, 6, NULL, 1);
-    xTaskCreate(ui_task, "ui", 4096, NULL, 3, NULL);
+    xTaskCreate(ui_task, "ui", 8192, NULL, 3, NULL);
     xTaskCreate(battery_task, "battery", 3072, NULL, 2, NULL);
 }

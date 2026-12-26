@@ -127,22 +127,25 @@ To use the device as a plain microphone without Wispr, run the receiver with
 | Hold **PWR** 3 s | Power off (on battery) |
 | Press PWR | Power on |
 
-Screen colors:
-
-| Color | Meaning |
-|---|---|
-| Amber | Joining Wi-Fi |
-| Blue | Waiting for the Mac (receiver not running or unreachable) |
-| Green | Ready |
-| Red + level bar | Streaming |
-| Purple | Button held but no Mac connected |
+The screen is a monochrome green phosphor CRT scope: live waveform with fading trails, grid and
+centreline, segmented VU meter, frequency / amplitude / dB readouts and battery. The header shows
+`SIGNAL INPUT` and the link state: `SYSTEM NOMINAL` (ready), `TX ACTIVE` (streaming), `AWAITING
+HOST` (receiver not running or unreachable), `NO CARRIER` (button held without a Mac), or `LINK
+DOWN`. With no audio it shows a faint idle sine and `--- HZ`.
 
 ## Troubleshooting
 
-- **Stays blue.** Check that the receiver is running (`tail -f ~/Library/Logs/espmic.log`) and
-  that `ping espmic.local` works. Guest networks often isolate clients from each other.
-- **Wispr doesn't react.** The receiver log says `Accessibility permission missing`. Grant it (see
-  step 6), then restart the receiver.
+- **Status says `AWAITING HOST`.** Check that the receiver is running (`tail -f ~/Library/Logs/espmic.log`)
+  and that `ping espmic.local` works. Guest networks often isolate clients from each other.
+- **Wispr doesn't react to the button (audio still streams).** macOS ties event-posting permission
+  to the exact binary hash of the receiver, so it breaks silently after a receiver rebuild. Run:
+  ```sh
+  tccutil reset PostEvent
+  launchctl kickstart -k gui/$(id -u)/com.espmic.receiver
+  ```
+  then in System Settings → Privacy & Security → Accessibility toggle `espmic` off and on again
+  (or remove it and re-add `~/Library/Application Support/espmic/espmic`). The log must not say
+  `Accessibility permission missing` after that.
 - **Wispr records the wrong mic.** Select **Waveshare Mic** in Wispr's settings.
 - **Silence in recordings.** Run `system_profiler SPAudioDataType | grep -A5 "Waveshare Mic"`. If
   nothing shows, re-run `mac/driver/install.sh`.

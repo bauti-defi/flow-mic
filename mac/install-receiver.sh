@@ -25,6 +25,16 @@ fi
 
 mkdir -p "$here/build" "$app_dir" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 swiftc -O -swift-version 5 "$here/receiver/main.swift" -o "$here/build/espmic"
+
+# macOS ties Accessibility/PostEvent permission to the exact binary hash. Replacing an
+# unchanged binary would silently revoke it, so leave it alone and only restart the agent.
+if cmp -s "$here/build/espmic" "$bin" && [ -f "$plist" ]; then
+    echo "receiver unchanged; keeping installed binary and its permissions"
+    launchctl bootstrap "$domain" "$plist"
+    exit 0
+fi
+replaced=0
+[ -f "$bin" ] && replaced=1
 install -m 0755 "$here/build/espmic" "$bin"
 
 cat > "$plist" <<EOF
@@ -47,4 +57,9 @@ plutil -lint "$plist" >/dev/null
 
 launchctl bootstrap "$domain" "$plist"
 echo "installed $label; logs: $log"
-echo "If prompted, allow espmic under System Settings > Privacy & Security > Accessibility (needed to press Fn for Wispr Flow)."
+if [ "$replaced" = 1 ]; then
+    echo "The receiver binary changed, so macOS may refuse to press Fn until you re-grant it:"
+    echo "  1. tccutil reset PostEvent"
+    echo "  2. System Settings > Privacy & Security > Accessibility: toggle espmic off, then on"
+fi
+echo "First run: allow espmic under System Settings > Privacy & Security > Accessibility (needed to press Fn for Wispr Flow)."

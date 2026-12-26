@@ -3,6 +3,7 @@
 # ~/.config/espmic/wifi_secrets.h (outside the repo, readable only by you).
 # Override the location with ESPMIC_SECRETS_DIR. The network must be 2.4 GHz.
 set -euo pipefail
+export LC_ALL=C  # SSID/password limits are in bytes, not characters
 
 dir="${ESPMIC_SECRETS_DIR:-$HOME/.config/espmic}"
 file="$dir/wifi_secrets.h"
