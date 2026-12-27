@@ -849,13 +849,18 @@ final class ReceiverHub: @unchecked Sendable {
         return true
     }
 
-    /// A session restarted its talk without an end flag. Never cancel another active device;
-    /// only release the key if this was the last active talker.
-    func talkRestart(session: Receiver) {
+    /// Removes one device from the active talk mixer; returns whether it was talking.
+    private func detachTalker(_ session: Receiver) -> Bool {
         let id = ObjectIdentifier(session)
         let wasActive = activeTalkers.removeValue(forKey: id) != nil
         activeHandsFree.remove(id)
-        if wasActive && activeTalkers.isEmpty {
+        return wasActive
+    }
+
+    /// A session restarted its talk without an end flag. Never cancel another active device;
+    /// only release the key if this was the last active talker.
+    func talkRestart(session: Receiver) {
+        if detachTalker(session) && activeTalkers.isEmpty {
             if dictationKey.isActive { dictationKey.endNow() }
             resetCaps()
         }
@@ -890,9 +895,7 @@ final class ReceiverHub: @unchecked Sendable {
     }
 
     func talkEnded(session: Receiver, at now: Date) {
-        let id = ObjectIdentifier(session)
-        let wasActive = activeTalkers.removeValue(forKey: id) != nil
-        activeHandsFree.remove(id)
+        let wasActive = detachTalker(session)
         let secs = now.timeIntervalSince(session.talkStarted)
         let peakDB = 20 * log10(max(Double(session.talkPeak), 1) / 32768)
         let stats = String(format: "%.1fs, %d packets, %d lost, %d underruns, peak %.1f dBFS",
@@ -915,9 +918,7 @@ final class ReceiverHub: @unchecked Sendable {
     /// A session stopped sending audio mid-talk (reboot, out of range): detach only that
     /// session; keep the key for other active talkers.
     func sessionAudioTimedOut(_ session: Receiver) {
-        let id = ObjectIdentifier(session)
-        let wasActive = activeTalkers.removeValue(forKey: id) != nil
-        activeHandsFree.remove(id)
+        let wasActive = detachTalker(session)
         session.talkActive = false
         session.talkRejected = false
         if !wasActive {
@@ -939,9 +940,7 @@ final class ReceiverHub: @unchecked Sendable {
     /// New ACK session for one device: reset only that session; if it was the sole active
     /// talker release the key, otherwise keep the key held for the remaining talkers.
     func sessionRebooted(_ session: Receiver) {
-        let id = ObjectIdentifier(session)
-        let wasActive = activeTalkers.removeValue(forKey: id) != nil
-        activeHandsFree.remove(id)
+        let wasActive = detachTalker(session)
         session.talkActive = false
         session.talkRejected = false
         if wasActive && activeTalkers.isEmpty {
