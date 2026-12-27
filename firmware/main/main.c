@@ -60,7 +60,6 @@ static const char *TAG = "flowmic";
 // Defaults match the Waveshare ESP32-S3-Touch-LCD-1.54; change them with
 // `idf.py menuconfig` -> "Flow Mic board configuration" (main/Kconfig.projbuild).
 #define PIN_POWER_LATCH ((gpio_num_t)CONFIG_FLOWMIC_PIN_POWER_LATCH)  // high keeps battery power on
-#define PIN_BAT_ADC     ((gpio_num_t)CONFIG_FLOWMIC_PIN_BAT_ADC)
 #define PIN_CHARGING    ((gpio_num_t)CONFIG_FLOWMIC_PIN_CHARGING)     // low while charging (-1 = none)
 #define PIN_BTN_PWR     ((gpio_num_t)CONFIG_FLOWMIC_PIN_BTN_PWR)      // PWR: wake toggle; +BOOT 3 s = off
 #define PIN_BTN_TALK    ((gpio_num_t)CONFIG_FLOWMIC_PIN_BTN_TALK)     // BOOT: push-to-talk
@@ -1605,35 +1604,38 @@ static int ui_text_w(const char *s) {
     return n > 0 ? n * 6 - 1 : 0;
 }
 
-static void ui_text(int x, int y, const char *s, uint8_t v) {
+// Shared glyph renderer: scale=1 for 5x7 text; overwrite=false max-blends, true writes
+// (dark-on-bright inverse banners).
+static void ui_text_draw(int x, int y, const char *s, uint8_t v, int scale, bool overwrite) {
     for (; *s; s++) {
         const char *p = strchr(FONT_CHARS, *s);
         const uint8_t *g = FONT_DATA[p ? (size_t)(p - FONT_CHARS) : 0];
         for (int col = 0; col < 5; col++) {
             for (int row = 0; row < 7; row++) {
-                if (g[col] & (1 << row)) lum_max(x + col, y + row, v);
+                if (!(g[col] & (1 << row))) continue;
+                for (int dy = 0; dy < scale; dy++) {
+                    for (int dx = 0; dx < scale; dx++) {
+                        const int xx = x + col * scale + dx, yy = y + row * scale + dy;
+                        if (overwrite) lum_set(xx, yy, v);
+                        else lum_max(xx, yy, v);
+                    }
+                }
             }
         }
-        x += 6;
+        x += 6 * scale;
     }
+}
+
+static void ui_text(int x, int y, const char *s, uint8_t v) {
+    ui_text_draw(x, y, s, v, 1, false);
 }
 
 static void ui_text_right(int xr, int y, const char *s, uint8_t v) {
     ui_text(xr - ui_text_w(s), y, s, v);
 }
 
-// Dark-on-bright variant for inverse-video banners (writes instead of max-blending).
 static void ui_text_set(int x, int y, const char *s, uint8_t v) {
-    for (; *s; s++) {
-        const char *p = strchr(FONT_CHARS, *s);
-        const uint8_t *g = FONT_DATA[p ? (size_t)(p - FONT_CHARS) : 0];
-        for (int col = 0; col < 5; col++) {
-            for (int row = 0; row < 7; row++) {
-                if (g[col] & (1 << row)) lum_set(x + col, y + row, v);
-            }
-        }
-        x += 6;
-    }
+    ui_text_draw(x, y, s, v, 1, true);
 }
 
 static void ui_text_set_right(int xr, int y, const char *s, uint8_t v) {
@@ -1645,23 +1647,8 @@ static int ui_text_scale_w(const char *s, int scale) {
     return n > 0 ? n * 6 * scale - scale : 0;
 }
 
-// Scaled inverse-video text (2x for the REC banner).
 static void ui_text_scale_set(int x, int y, const char *s, uint8_t v, int scale) {
-    for (; *s; s++) {
-        const char *p = strchr(FONT_CHARS, *s);
-        const uint8_t *g = FONT_DATA[p ? (size_t)(p - FONT_CHARS) : 0];
-        for (int col = 0; col < 5; col++) {
-            for (int row = 0; row < 7; row++) {
-                if (!(g[col] & (1 << row))) continue;
-                for (int dy = 0; dy < scale; dy++) {
-                    for (int dx = 0; dx < scale; dx++) {
-                        lum_set(x + col * scale + dx, y + row * scale + dy, v);
-                    }
-                }
-            }
-        }
-        x += 6 * scale;
-    }
+    ui_text_draw(x, y, s, v, scale, true);
 }
 
 static void ui_text_scale_right_set(int xr, int y, const char *s, uint8_t v, int scale) {
