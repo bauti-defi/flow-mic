@@ -470,7 +470,8 @@ macOS-only; the firmware itself only needs ESP-IDF ≥ 5.5, < 5.6 and the compon
 - **Bench test without pressing buttons.** Build the chosen board with `-DFLOWMIC_SELFTEST=1`
   (via `idf.py -B build/<board> -DSDKCONFIG=build/<board>/sdkconfig ... build flash`) to simulate a
   button hold for 8 s out of every 12 s (the Mac presses Fn on every simulated talk, so stop the
-  receiver first if you don't want Wispr triggered). Rebuild with `-DFLOWMIC_SELFTEST=0` afterwards.
+  receiver first if you don't want Wispr triggered). The flag sticks in the CMake cache;
+  `flash-firmware.sh` always builds with `-DFLOWMIC_SELFTEST=0`, so a normal flash restores it.
 - **Flash script refuses a board.** `flash-firmware.sh` checks the port's reported flash size:
   `touch-lcd` expects 16MB and `epaper` expects 8MB. A mismatch means the wrong port or wrong
   `--board`; fix it rather than passing `--force`. If `firmware/build/<board>/sdkconfig` belongs

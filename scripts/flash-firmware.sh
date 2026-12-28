@@ -116,8 +116,11 @@ if [ -f "$build_dir/sdkconfig" ]; then
     fi
 fi
 echo "building $board firmware in $build_dir..."
+# FLOWMIC_SELFTEST is a CMake cache variable: a bench build (-DFLOWMIC_SELFTEST=1) would otherwise
+# stick in $build_dir and every later flash would ship the self-pressing test firmware.
 SDKCONFIG_DEFAULTS="sdkconfig.defaults;$board_defaults" \
-    idf.py -B "$build_dir" -DSDKCONFIG="$build_dir/sdkconfig" -DIDF_TARGET=esp32s3 build
+    idf.py -B "$build_dir" -DSDKCONFIG="$build_dir/sdkconfig" -DIDF_TARGET=esp32s3 \
+        -DFLOWMIC_SELFTEST=0 build
 if ! grep -q "^${board_macro}=y$" "$build_dir/sdkconfig" ||
    ! grep -q "^CONFIG_ESPTOOLPY_FLASHSIZE_${expected_mb}MB=y$" "$build_dir/sdkconfig"; then
     echo "error: generated $build_dir/sdkconfig does not match $board (expected ${expected_mb}MB)" >&2
