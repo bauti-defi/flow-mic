@@ -51,8 +51,10 @@
 #include "epaper.h"
 #include "font5x7.h"
 #include "identity.h"
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
 #include "wakeword.h"
 #include "wakeword_model.h"
+#endif
 
 static const char *TAG = "flowmic";
 
@@ -89,6 +91,10 @@ static const char *TAG = "flowmic";
 #define BOARD_NAME "Waveshare ESP32-S3-Touch-LCD-1.54"
 #define BOARD_MDNS_TXT "touch_lcd_154"
 #define BAT_ADC_MULT 3  // LCD board uses a 1/3 battery divider
+#endif
+// The touch panel's only function is toggling the wake word.
+#if defined(CONFIG_FLOWMIC_WAKE_WORD) && !defined(CONFIG_FLOWMIC_BOARD_EPAPER_154)
+#define WAKE_TOUCH_TOGGLE 1
 #endif
 #define TOUCH_I2C_ADDR  0x15  // CST816S capacitive touch controller
 #define TOUCH_TOGGLE_MIN_US (350 * 1000LL)  // deliberate hold; reject brief ghost touches
@@ -205,14 +211,18 @@ static int16_t s_scope[SCOPE_SAMPLES];
 
 static atomic_bool s_wifi_up;
 static atomic_bool s_talking;
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
 static atomic_llong s_last_loud_us;
+#endif
 static atomic_bool s_ptt;
 static atomic_bool s_handsfree;
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
 static atomic_bool s_wake_on;
+static bool s_ww_ok;
+#endif
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
 static atomic_bool s_cancel_request;  // ePaper PWR tap during a recording asks audio_task to cancel
 #endif
-static bool s_ww_ok;
 static atomic_int s_battery = 255;
 static atomic_bool s_charging;
 static bool send_ctrl(uint8_t type, char iv1, uint32_t *seq, const struct sockaddr_in *dst,
@@ -367,7 +377,7 @@ static void mic_init(i2c_master_bus_handle_t i2c) {
 }
 
 // ---- Touch (CST816S on the shared I2C bus; LCD board only) ----
-#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
+#ifdef WAKE_TOUCH_TOGGLE
 static i2c_master_dev_handle_t s_touch;
 
 static bool touch_init(i2c_master_bus_handle_t bus) {
@@ -405,7 +415,7 @@ static int touch_pressed_state(void) {
     if (i2c_master_transmit_receive(s_touch, &reg, 1, d, sizeof(d), 20) != ESP_OK) return -1;
     return d[1] > 0 ? 1 : 0;
 }
-#endif  // !CONFIG_FLOWMIC_BOARD_EPAPER_154
+#endif  // WAKE_TOUCH_TOGGLE
 
 // A peer is live if it subscribed within PEER_TIMEOUT_US. An ongoing talk keeps
 // streaming to the last peer until release, so one late SUBSCRIBE never cuts speech.
@@ -506,7 +516,9 @@ static void audio_task(void *arg) {
     (void)arg;
     static int16_t in[FRAME_SAMPLES * 2];
     static int16_t pcm[FRAME_SAMPLES];
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
     static int16_t pcm16[FRAME_SAMPLES / 3];
+#endif
     static uint8_t pkt[AUDIO_PACKET_LEN];
     pkt_hdr_t *hdr = (pkt_hdr_t *)pkt;
     uint32_t seq = 0;
@@ -517,6 +529,9 @@ static void audio_task(void *arg) {
     uint32_t key_gen = 0;  // 0 means "no session key loaded yet"; s_session_gen starts at 0
     bool session_valid = false;
 
+    bool tap_pending = false;  // ePaper: first short BOOT tap waiting to see if a second follows
+    (void)tap_pending;
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
     // Wake-word session ("hey rick"): hands-free stream that stops itself on silence.
     bool wake_active = false;
     bool wake_speech = false;
@@ -532,7 +547,6 @@ static void audio_task(void *arg) {
     int ww_active_wr = 0;
     int ww_active_count = 0;
     int64_t last_wake_reject_log_us = 0;
-    bool tap_pending = false;  // ePaper: first short BOOT tap waiting to see if a second follows
 #define WAKE_COOLDOWN_US (1 * 1000 * 1000LL)
 #define WAKE_END(now_us, reason) do { \
         wake_active = false; \
@@ -542,6 +556,10 @@ static void audio_task(void *arg) {
         ww_streaming = false; \
         ESP_LOGI(TAG, "wake session end (%s)", (reason)); \
     } while (0)
+#else
+    const bool wake_active = false;
+#define WAKE_END(now_us, reason) do { } while (0)
+#endif
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
     bool talk_raw_prev = false;
     bool second_tap_down = false;
@@ -566,6 +584,7 @@ static void audio_task(void *arg) {
             for (int i = 0; i < FRAME_SAMPLES; i++) s_ring[(w + i) & (SCOPE_SAMPLES * 2 - 1)] = pcm[i];
             atomic_store_explicit(&s_ring_w, w + FRAME_SAMPLES, memory_order_release);
         }
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
         int frame_peak = 0;
         int64_t frame_sumsq = 0;
         for (int i = 0; i < FRAME_SAMPLES; i++) {
@@ -578,6 +597,7 @@ static void audio_task(void *arg) {
         for (int i = 0; i < FRAME_SAMPLES / 3; i++) {
             pcm16[i] = (int16_t)(((int32_t)pcm[3 * i] + pcm[3 * i + 1] + pcm[3 * i + 2]) / 3);
         }
+#endif
 
         const int64_t now = esp_timer_get_time();
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
@@ -660,6 +680,7 @@ static void audio_task(void *arg) {
             }
         }
 
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
         // A button gesture takes over from an auto-started wake session.
         if (wake_active && gesture.state != G_IDLE) WAKE_END(now, "button");
 
@@ -761,6 +782,7 @@ static void audio_task(void *arg) {
             else if (now - wake_start_us >= WAKE_SESSION_MAX_US) why = "timeout";
             if (why) WAKE_END(now, why);
         }
+#endif  // CONFIG_FLOWMIC_WAKE_WORD
 
         // Submit/Cancel: LCD PLUS button; on ePaper BOOT tap = submit during a wake session,
         // Enter while idle, and PWR tap = cancel while recording. Cancel taps Escape and ends
@@ -833,7 +855,9 @@ static void audio_task(void *arg) {
         atomic_store(&s_talking, talking);
     }
 #undef WAKE_END
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
 #undef WAKE_COOLDOWN_US
+#endif
 }
 
 // ---------------------------------------------------------------- crypto
@@ -1143,12 +1167,15 @@ static void hex_encode(const uint8_t *in, size_t len, char *out) {
     out[len * 2] = '\0';
 }
 
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
 static void wake_setting_save(bool on);
+#endif
 
 // Runtime provisioning over the trusted physical USB console:
 //   FLOWMIC_WIFI <hex(ssid)> <hex(password)>   store Wi-Fi credentials in NVS ("wifi")
 //   FLOWMIC_PAIR <hex(mac_pub)>                pin/replace the computer's P-256 public key
-//   FLOWMIC_WAKE <0|1>                         disable/enable the wake word (persisted in NVS)
+//   FLOWMIC_WAKE <0|1>                         disable/enable the wake word (persisted in NVS);
+//                                              only with CONFIG_FLOWMIC_WAKE_WORD
 // The device stores no computer secret: only its own private key, the computer's public
 // key, and Wi-Fi credentials. Wi-Fi and pairing survive normal reflashes; `--erase` wipes them.
 static void wifi_provision_task(void *arg) {
@@ -1217,6 +1244,7 @@ static void wifi_provision_task(void *arg) {
             hex_encode(dev_pub, MAC_PUB_LEN, dev_hex);
             printf("FLOWMIC_PAIR_OK %s\n", dev_hex);
             fflush(stdout);
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
         } else if (strcmp(cmd, "FLOWMIC_WAKE") == 0) {
             bool on;
             if (!arg1 || arg2 || (strcmp(arg1, "0") != 0 && strcmp(arg1, "1") != 0)) {
@@ -1230,6 +1258,7 @@ static void wifi_provision_task(void *arg) {
             ESP_LOGI(TAG, "wake word: %s (serial)", on ? "enabled" : "disabled");
             printf("FLOWMIC_WAKE_OK %s\n", on ? "on" : "off");
             fflush(stdout);
+#endif
         }
     }
 }
@@ -1500,10 +1529,12 @@ static void power_off(void) {
 #endif
 }
 
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
 static void wake_toggle(const char *how);
+#endif
 
 // Shared PWR/BOOT handling for both UI tasks:
-//   PWR short press (idle) -> wake-word toggle
+//   PWR short press (idle) -> wake-word toggle (only with CONFIG_FLOWMIC_WAKE_WORD)
 //   BOOT + PWR held 3 s     -> power off
 typedef struct {
     bool pwr_prev;
@@ -1539,8 +1570,8 @@ static void power_button_poll(pwr_btn_ctx_t *c, int64_t now, bool talking) {
         if (c->pwr_armed && !c->pwr_combo && now - c->pwr_started < 600 * 1000LL) {
 #ifdef CONFIG_FLOWMIC_BOARD_EPAPER_154
             if (talking) atomic_store(&s_cancel_request, true);
-            else wake_toggle("pwr");
-#else
+#endif
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
             if (!talking) wake_toggle("pwr");
 #endif
         }
@@ -1971,6 +2002,7 @@ static void crt_present(uint32_t frame, bool use_persist) {
 
 #endif  // !CONFIG_FLOWMIC_BOARD_EPAPER_154
 
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
 // ---- Wake-word on/off setting (NVS key "wake_on"; default from Kconfig) ----
 static bool wake_setting_load(void) {
     const uint8_t def = CONFIG_FLOWMIC_WAKE_WORD_DEFAULT ? 1 : 0;
@@ -2018,8 +2050,9 @@ static void wake_toggle(const char *how) {
     // audio_task resets the wake-word front end itself when detection is ineligible.
     ESP_LOGI(TAG, "wake word: %s (%s)", on ? "enabled" : "disabled", how);
 }
+#endif  // CONFIG_FLOWMIC_WAKE_WORD
 
-#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
+#ifdef WAKE_TOUCH_TOGGLE
 // Poll touch independently of LCD rendering. UI frames can take ~200 ms when
 // the scope/face animation slows down, which made a 350-1200 ms hold become an
 // unreliable 0-2 sample measurement. A dedicated 20 ms task measures the
@@ -2075,7 +2108,7 @@ static void touch_task(void *arg) {
         vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
     }
 }
-#endif  // !CONFIG_FLOWMIC_BOARD_EPAPER_154
+#endif  // WAKE_TOUCH_TOGGLE
 
 #ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
 static void ui_task(void *arg) {
@@ -2248,6 +2281,7 @@ static void ui_task(void *arg) {
                 for (int xx = 8; xx < 13; xx++) lum_max(xx, yy, ind);
             }
             ui_text(18, UI_FOOT_Y, "STANDBY", 130);
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
             if (atomic_load(&s_wake_on)) {
                 for (int yy = UI_FOOT_Y - 1; yy <= UI_FOOT_Y + 7; yy++) {
                     for (int xx = 78; xx < 154; xx++) lum_set(xx, yy, 200);
@@ -2256,6 +2290,7 @@ static void ui_task(void *arg) {
             } else {
                 ui_text(82, UI_FOOT_Y, "HEY RICK OFF", 95);
             }
+#endif
             const int b = atomic_load(&s_battery);
             if (b == 255) snprintf(batt, sizeof batt, "BAT --%%");
             else snprintf(batt, sizeof batt, "BAT %d%%%s", b, atomic_load(&s_charging) ? " CHG" : "");
@@ -2298,7 +2333,11 @@ static void epaper_ui_task(void *arg) {
         const bool talking = atomic_load(&s_talking);
         const bool ptt = atomic_load(&s_ptt);
         const bool hf = atomic_load(&s_handsfree);
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
         const bool wake_on = atomic_load(&s_wake_on);
+#else
+        const bool wake_on = false;
+#endif
         const int battery = atomic_load(&s_battery);
         const bool charging = atomic_load(&s_charging);
         struct sockaddr_in tmp;
@@ -2344,7 +2383,9 @@ static void epaper_ui_task(void *arg) {
         }
         epaper_wave(scope, 256, 13, 72, 174, 36, true);
 
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
         epaper_text(10, 121, wake_on ? "WAKE ON" : "WAKE OFF", 2, true);
+#endif
         epaper_text_right(190, 121, linked ? "LINKED" : "NO MAC", 2, true);
         epaper_text(10, 140, linked ? "MAC READY" : "PAIR OVER USB", 2, true);
 
@@ -2359,8 +2400,12 @@ static void epaper_ui_task(void *arg) {
             epaper_text(8, 184, "HOLD BOTH 3S OFF", 1, true);
         } else {
             epaper_text(8, 164, "BOOT HOLD TALK TAP ENTER", 1, true);
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
             epaper_text(8, 174, "PWR TAP WAKE BOTH 3S OFF", 1, true);
             epaper_text(8, 184, wake_on ? "SAY HEY RICK TO DICTATE" : "WAKE OFF - PWR TO ENABLE", 1, true);
+#else
+            epaper_text(8, 174, "HOLD BOTH 3S OFF", 1, true);
+#endif
         }
 
         const bool full = (refresh_count == 0) || (refresh_count % 20 == 0);
@@ -2434,7 +2479,7 @@ void app_main(void) {
     };
     ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_cfg, &i2c));
     mic_init(i2c);
-#ifndef CONFIG_FLOWMIC_BOARD_EPAPER_154
+#ifdef WAKE_TOUCH_TOGGLE
     const bool touch_ok = touch_init(i2c);
 #endif
 
@@ -2442,6 +2487,7 @@ void app_main(void) {
     // Fresh per-boot nonce; filled after Wi-Fi init so the RNG has true entropy.
     esp_fill_random(s_device_nonce, sizeof(s_device_nonce));
 
+#ifdef CONFIG_FLOWMIC_WAKE_WORD
     atomic_store(&s_wake_on, wake_setting_load());
     if (!ww_init()) {
         s_ww_ok = false;
@@ -2451,6 +2497,9 @@ void app_main(void) {
         s_ww_ok = true;
         ESP_LOGI(TAG, "wake word: %s (\"hey rick\", local CNN)", atomic_load(&s_wake_on) ? "enabled" : "disabled");
     }
+#else
+    ESP_LOGI(TAG, "wake word: not compiled in");
+#endif
 
     xTaskCreate(net_task, "net", 12288, NULL, 5, NULL);  // ECDSA handshake needs stack headroom
     xTaskCreatePinnedToCore(audio_task, "audio", 6144, NULL, 6, NULL, 1);
@@ -2458,7 +2507,9 @@ void app_main(void) {
     xTaskCreatePinnedToCore(epaper_ui_task, "ui", 6144, NULL, 3, NULL, 0);
 #else
     xTaskCreatePinnedToCore(ui_task, "ui", 8192, NULL, 3, NULL, 0);
+#ifdef WAKE_TOUCH_TOGGLE
     if (touch_ok) xTaskCreatePinnedToCore(touch_task, "touch", 4096, NULL, 4, NULL, 0);
+#endif
 #endif
     xTaskCreate(battery_task, "battery", 3072, NULL, 2, NULL);
 }

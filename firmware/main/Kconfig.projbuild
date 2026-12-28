@@ -64,8 +64,18 @@ menu "Flow Mic board configuration"
         default -1 if FLOWMIC_BOARD_EPAPER_154
         default 48
 
+    config FLOWMIC_WAKE_WORD
+        bool "Include the \"hey rick\" wake word"
+        default n
+        help
+            Compiles in the local wake-word detector, its model weights and buffers,
+            and every on-device toggle (touch hold, PWR tap, FLOWMIC_WAKE console
+            command). When off, none of that exists in the image and any wake setting
+            stored in NVS is ignored.
+
     config FLOWMIC_WAKE_WORD_DEFAULT
         bool "Wake word (\"hey rick\") enabled by default"
+        depends on FLOWMIC_WAKE_WORD
         default y
         help
             Local on-device wake-word detection. Press and hold the screen ~0.4 s

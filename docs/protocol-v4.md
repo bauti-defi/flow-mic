@@ -148,7 +148,8 @@ Trusted USB serial console commands (no Wi-Fi password is compiled into firmware
 - `FLOWMIC_PAIR <hex(mac_pub)>` → pins/replaces the computer public key; replies
   `FLOWMIC_PAIR_OK <hex(dev_pub)>` or `FLOWMIC_PAIR_ERR`.
 - `FLOWMIC_WAKE <0|1>` → disables/enables the local "hey rick" wake word and persists it in
-  NVS; replies `FLOWMIC_WAKE_OK on|off` or `FLOWMIC_WAKE_ERR`.
+  NVS; replies `FLOWMIC_WAKE_OK on|off` or `FLOWMIC_WAKE_ERR`. Only in builds with
+  `CONFIG_FLOWMIC_WAKE_WORD` (off by default); other builds ignore the command.
 
 ## Storage summary
 

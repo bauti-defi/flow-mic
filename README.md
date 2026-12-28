@@ -12,7 +12,8 @@ the same existing **Flow Mic** virtual input. It also works as a remote button f
 - Hold talk on the device (left **BOOT** on Touch-LCD; **BOOT** ≥250 ms on ePaper): it streams its
   microphone over Wi-Fi, and the Mac sees the audio as a normal input device called **Flow Mic**.
 - With Wispr Flow running, holding talk also holds Wispr's push-to-talk key (Fn). Release to paste
-  the text. Wake phrase **"hey rick"** (when enabled) opens hands-free dictation.
+  the text. Wake phrase **"hey rick"** opens hands-free dictation in builds that include it (off by
+  default, see [Wake word](#wake-word-hey-rick)).
 - A short **BOOT** tap while recording submits (ends the stream so Wispr pastes); **PLUS** on
   Touch-LCD or **PWR** on ePaper cancels. An idle **BOOT** tap sends Enter on ePaper; Touch-LCD
   uses **PLUS** for Enter while idle.
@@ -315,6 +316,11 @@ Double-click hands-free latching works on ePaper too (feature parity with Touch-
 apart. There is still no touch panel on ePaper.
 
 ## Wake word: "hey rick"
+
+**Not included by default.** Standard builds leave out the detector, its model and buffers, touch
+input, and every toggle, so a screen press, PWR tap or `FLOWMIC_WAKE` cannot turn it on; the
+`HEY RICK` / `WAKE` labels are not shown. To include it, enable `FLOWMIC_WAKE_WORD` in `menuconfig`
+and reflash. Everything about the wake word below and in the tables above applies only to such builds.
 
 The firmware listens locally for the wake phrase **"hey rick"** using a small CNN running on the
 ESP32-S3 itself (~8.9k parameters / ~36 KB of weights in flash, ~93 KB working buffers in the
